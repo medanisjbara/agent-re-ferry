@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use crate::model::Session;
+use crate::model::{Runtime, Session};
 
 const MAX_TITLE: usize = 64;
 const MAX_WORKSPACE: usize = 28;
@@ -28,13 +28,19 @@ pub fn table(sessions: &[Session]) -> Result<()> {
     }
 
     let now = Utc::now();
-    let known: HashSet<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
-    let mut children: HashMap<&str, Vec<&Session>> = HashMap::new();
+    let known: HashSet<(Runtime, &str)> = sessions
+        .iter()
+        .map(|session| (session.runtime, session.id.as_str()))
+        .collect();
+    let mut children: HashMap<(Runtime, &str), Vec<&Session>> = HashMap::new();
     let mut roots: Vec<&Session> = Vec::new();
     for session in sessions {
         match session.parent.as_deref() {
-            Some(parent) if known.contains(parent) => {
-                children.entry(parent).or_default().push(session);
+            Some(parent) if known.contains(&(session.runtime, parent)) => {
+                children
+                    .entry((session.runtime, parent))
+                    .or_default()
+                    .push(session);
             }
             _ => roots.push(session),
         }
@@ -49,6 +55,7 @@ pub fn table(sessions: &[Session]) -> Result<()> {
     let rows: Vec<Row> = ordered
         .iter()
         .map(|(depth, session)| Row {
+            runtime: session.runtime.as_str(),
             age: age(session.updated_at, now),
             steps: session.steps.to_string(),
             id: format!("{}{}", indent(*depth, &session.id), last_marker(session)),
@@ -60,6 +67,12 @@ pub fn table(sessions: &[Session]) -> Result<()> {
         })
         .collect();
 
+    let runtime_width = rows
+        .iter()
+        .map(|row| row.runtime.len())
+        .max()
+        .unwrap_or(0)
+        .max("RUNTIME".len());
     let age_width = width(&rows, |row| &row.age).max("AGE".len());
     let steps_width = width(&rows, |row| &row.steps).max("STEPS".len());
     let id_width = width(&rows, |row| &row.id).max("ID".len());
@@ -67,14 +80,14 @@ pub fn table(sessions: &[Session]) -> Result<()> {
 
     writeln!(
         out,
-        "{:age_width$}  {:>steps_width$}  {:id_width$}  {:workspace_width$}  TITLE",
-        "AGE", "STEPS", "ID", "WORKSPACE"
+        "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:workspace_width$}  TITLE",
+        "RUNTIME", "AGE", "STEPS", "ID", "WORKSPACE"
     )?;
     for row in &rows {
         writeln!(
             out,
-            "{:age_width$}  {:>steps_width$}  {:id_width$}  {:workspace_width$}  {}",
-            row.age, row.steps, row.id, row.workspace, row.title
+            "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:workspace_width$}  {}",
+            row.runtime, row.age, row.steps, row.id, row.workspace, row.title
         )?;
     }
 
@@ -92,6 +105,7 @@ pub fn table(sessions: &[Session]) -> Result<()> {
 }
 
 struct Row {
+    runtime: &'static str,
     age: String,
     steps: String,
     id: String,
@@ -102,11 +116,11 @@ struct Row {
 fn push_tree<'a>(
     session: &'a Session,
     depth: u32,
-    children: &HashMap<&'a str, Vec<&'a Session>>,
+    children: &HashMap<(Runtime, &'a str), Vec<&'a Session>>,
     ordered: &mut Vec<(u32, &'a Session)>,
 ) {
     ordered.push((depth, session));
-    if let Some(kids) = children.get(session.id.as_str()) {
+    if let Some(kids) = children.get(&(session.runtime, session.id.as_str())) {
         for kid in kids {
             push_tree(kid, depth + 1, children, ordered);
         }
@@ -136,7 +150,12 @@ fn render_glyph(id: &str) -> String {
 }
 
 fn short_id(id: &str) -> String {
-    id.chars().take(SHORT_ID).collect()
+    let take = if id.starts_with("ses_") {
+        SHORT_ID + 4
+    } else {
+        SHORT_ID
+    };
+    id.chars().take(take).collect()
 }
 
 fn last_marker(session: &Session) -> &'static str {
@@ -245,14 +264,18 @@ mod tests {
         let child = session("bbbbbbbb-2222", Some("aaaaaaaa-1111"), false);
         let sessions = vec![parent, child];
 
-        let known: HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
-        let mut children: HashMap<&str, Vec<&Session>> = HashMap::new();
+        let known: HashSet<(Runtime, &str)> = sessions
+            .iter()
+            .map(|s| (s.runtime, s.id.as_str()))
+            .collect();
+        let mut children: HashMap<(Runtime, &str), Vec<&Session>> = HashMap::new();
         let mut roots = Vec::new();
         for session in &sessions {
             match session.parent.as_deref() {
-                Some(parent) if known.contains(parent) => {
-                    children.entry(parent).or_default().push(session)
-                }
+                Some(parent) if known.contains(&(session.runtime, parent)) => children
+                    .entry((session.runtime, parent))
+                    .or_default()
+                    .push(session),
                 _ => roots.push(session),
             }
         }
@@ -267,5 +290,6 @@ mod tests {
         assert_eq!(ordered[1].0, 1);
         assert_eq!(ordered[1].1.id, "bbbbbbbb-2222");
         assert_eq!(indent(1, "bbbbbbbb-2222"), "  └ bbbbbbbb");
+        assert_eq!(short_id("ses_daed8e465ffecmAKPGJ34yUN56"), "ses_daed8e46");
     }
 }

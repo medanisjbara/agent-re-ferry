@@ -28,7 +28,9 @@ impl Store {
     pub fn from_env() -> Result<Self> {
         let root = match std::env::var_os(HOME_ENV) {
             Some(value) => PathBuf::from(value),
-            None => home_dir()?.join(".gemini").join("antigravity-cli"),
+            None => super::home_dir(HOME_ENV)?
+                .join(".gemini")
+                .join("antigravity-cli"),
         };
         Ok(Self::at(root))
     }
@@ -190,12 +192,6 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
-}
-
-fn home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME is not set; set ARFERRY_AGY_HOME instead")
 }
 
 #[cfg(test)]
