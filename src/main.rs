@@ -1,6 +1,6 @@
 //! arferry — move an agent's continuity across runtimes.
 
-mod agy;
+mod adapters;
 mod model;
 mod render;
 
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
         } => {
             let mut sessions = Vec::new();
             if runtime.is_none() || matches!(runtime, Some(RuntimeArg::Agy)) {
-                sessions.extend(agy::Store::from_env()?.list()?);
+                sessions.extend(adapters::agy::Store::from_env()?.list()?);
             }
             if json {
                 render::json(&sessions)
