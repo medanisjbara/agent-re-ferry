@@ -16,7 +16,7 @@ use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::model::{Runtime, Session, Source};
-use crate::transcript::Digest;
+use crate::transcript::{Digest, ReduceOptions};
 
 /// Overrides the OpenCode data root (used by tests and custom setups).
 pub const HOME_ENV: &str = "ARFERRY_OPENCODE_HOME";
@@ -51,7 +51,7 @@ impl Store {
         self.root.join("opencode.db")
     }
 
-    pub fn digest(&self, id_or_prefix: &str, options: transcript::ReduceOptions) -> Result<Digest> {
+    pub fn digest(&self, id_or_prefix: &str, options: ReduceOptions) -> Result<Digest> {
         let db = self.db_path();
         if !db.exists() {
             bail!(
@@ -448,7 +448,7 @@ mod tests {
         let digest = Store::at(dir.path())
             .digest(
                 "ses_abc123",
-                transcript::ReduceOptions {
+                ReduceOptions {
                     max_tool_input_chars: 200,
                     max_tool_output_chars: 40,
                 },
@@ -507,12 +507,12 @@ mod tests {
 
         let store = Store::at(dir.path());
         let missing = store
-            .digest("ses_zzz", transcript::ReduceOptions::default())
+            .digest("ses_zzz", ReduceOptions::default())
             .unwrap_err();
         assert!(missing.to_string().contains("no opencode session"));
 
         let ambig = store
-            .digest("ses_aaa", transcript::ReduceOptions::default())
+            .digest("ses_aaa", ReduceOptions::default())
             .unwrap_err();
         assert!(ambig.to_string().contains("ambiguous session prefix"));
     }

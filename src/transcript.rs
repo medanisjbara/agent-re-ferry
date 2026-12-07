@@ -4,8 +4,25 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::model::Runtime;
+
+/// Caps for deterministic reduction across runtimes.
+#[derive(Debug, Clone, Copy)]
+pub struct ReduceOptions {
+    pub max_tool_input_chars: usize,
+    pub max_tool_output_chars: usize,
+}
+
+impl Default for ReduceOptions {
+    fn default() -> Self {
+        Self {
+            max_tool_input_chars: 280,
+            max_tool_output_chars: 400,
+        }
+    }
+}
 
 /// Complete reduced digest of a single session's transcript.
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +132,93 @@ pub fn truncate_chars(value: &str, max_chars: usize) -> (String, bool) {
     } else {
         (head, false)
     }
+}
+
+pub fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+}
+
+pub fn extract_command(input: &Value) -> Option<String> {
+    for key in ["command", "CommandLine"] {
+        if let Some(cmd) = non_empty_str(input.get(key)) {
+            return Some(cmd.to_owned());
+        }
+    }
+    None
+}
+
+pub fn extract_paths(input: &Value) -> Vec<String> {
+    let mut paths = Vec::new();
+    for key in [
+        "path",
+        "filePath",
+        "Path",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+    ] {
+        if let Some(path) = non_empty_str(input.get(key))
+            && !paths.iter().any(|existing| existing == path)
+        {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
+}
+
+pub fn summarize_input(
+    input: &Value,
+    max_chars: usize,
+    stats: &mut ReductionStats,
+) -> Option<String> {
+    let Value::Object(map) = input else {
+        let raw = input.to_string();
+        if raw == "null" {
+            return None;
+        }
+        let (short, truncated) = truncate_chars(&raw, max_chars);
+        if truncated {
+            stats.tool_inputs_truncated += 1;
+        }
+        return Some(short);
+    };
+
+    if map.is_empty() {
+        return None;
+    }
+
+    // Replace large file-body fields with a char count so write/edit calls don't embed
+    // entire source files into the reduced timeline.
+    let mut compact = serde_json::Map::with_capacity(map.len());
+    for (key, value) in map {
+        if matches!(
+            key.as_str(),
+            "content"
+                | "Content"
+                | "newString"
+                | "oldString"
+                | "Replacement"
+                | "Target"
+                | "CodeContent"
+        ) && let Some(text) = value.as_str()
+            && text.len() > 80
+        {
+            stats.tool_inputs_truncated += 1;
+            compact.insert(
+                key.clone(),
+                Value::String(format!("<{} chars>", text.chars().count())),
+            );
+            continue;
+        }
+        compact.insert(key.clone(), value.clone());
+    }
+
+    let serialized = Value::Object(compact).to_string();
+    let (short, truncated) = truncate_chars(&serialized, max_chars);
+    if truncated {
+        stats.tool_inputs_truncated += 1;
+    }
+    Some(short)
 }
 
 #[cfg(test)]
