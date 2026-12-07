@@ -1,0 +1,9 @@
+[package]
+name = "arferry"
+version = "0.1.0"
+edition = "2024"
+description = "Move an agent's continuity across runtimes"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
