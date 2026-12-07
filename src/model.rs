@@ -5,11 +5,20 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Runtime {
     Agy,
-    // OpenCode lands in the next PR.
+    OpenCode,
+}
+
+impl Runtime {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::OpenCode => "opencode",
+        }
+    }
 }
 
 /// One native session, normalised just far enough to be listed.

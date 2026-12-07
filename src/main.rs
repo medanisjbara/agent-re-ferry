@@ -41,6 +41,8 @@ enum SessionCommand {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum RuntimeArg {
     Agy,
+    #[value(name = "opencode")]
+    OpenCode,
 }
 
 fn main() -> Result<()> {
@@ -54,6 +56,10 @@ fn main() -> Result<()> {
             if runtime.is_none() || matches!(runtime, Some(RuntimeArg::Agy)) {
                 sessions.extend(adapters::agy::Store::from_env()?.list()?);
             }
+            if runtime.is_none() || matches!(runtime, Some(RuntimeArg::OpenCode)) {
+                sessions.extend(adapters::opencode::Store::from_env()?.list()?);
+            }
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             if json {
                 render::json(&sessions)
             } else {
@@ -109,13 +115,29 @@ mod tests {
     }
 
     #[test]
-    fn session_ls_only_knows_agy_for_now() {
-        let cli =
+    fn session_ls_accepts_both_runtimes_and_rejects_unknown() {
+        let agy_cli =
             Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "agy"]).expect("parse");
         assert!(matches!(
-            cli.command,
+            agy_cli.command,
             Command::Session {
-                command: SessionCommand::Ls { json: false, .. }
+                command: SessionCommand::Ls {
+                    runtime: Some(RuntimeArg::Agy),
+                    json: false
+                }
+            }
+        ));
+
+        let opencode_cli =
+            Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "opencode"])
+                .expect("parse");
+        assert!(matches!(
+            opencode_cli.command,
+            Command::Session {
+                command: SessionCommand::Ls {
+                    runtime: Some(RuntimeArg::OpenCode),
+                    json: false
+                }
             }
         ));
 
@@ -124,12 +146,15 @@ mod tests {
         assert!(matches!(
             alias_cli.command,
             Command::Session {
-                command: SessionCommand::Ls { json: true, .. }
+                command: SessionCommand::Ls {
+                    runtime: None,
+                    json: true
+                }
             }
         ));
 
         let err =
-            Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "opencode"]).unwrap_err();
+            Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "claude"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
     }
 }
