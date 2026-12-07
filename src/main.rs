@@ -17,6 +17,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Inspect native runtime sessions.
+    #[command(alias = "sessions")]
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
     /// List native sessions across runtimes.
     Ls {
         /// Only include sessions from this runtime.
@@ -37,7 +47,9 @@ fn main() -> Result<()> {
     restore_sigpipe();
 
     match Cli::parse().command {
-        Command::Ls { runtime, json } => {
+        Command::Session {
+            command: SessionCommand::Ls { runtime, json },
+        } => {
             let mut sessions = Vec::new();
             if runtime.is_none() || matches!(runtime, Some(RuntimeArg::Agy)) {
                 sessions.extend(agy::Store::from_env()?.list()?);
@@ -51,7 +63,7 @@ fn main() -> Result<()> {
     }
 }
 
-/// `arferry ls | head` should stop quietly, like every other Unix tool.
+/// `arferry session ls | head` should stop quietly, like every other Unix tool.
 fn restore_sigpipe() {
     #[cfg(unix)]
     // SAFETY: setting a signal disposition to the default is async-signal-safe and
@@ -88,11 +100,36 @@ mod tests {
     }
 
     #[test]
-    fn ls_only_knows_agy_for_now() {
-        let cli = Cli::try_parse_from(["arferry", "ls", "--runtime", "agy"]).expect("parse");
-        assert!(matches!(cli.command, Command::Ls { json: false, .. }));
+    fn session_without_subcommand_shows_help() {
+        let err = Cli::try_parse_from(["arferry", "session"]).unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
 
-        let err = Cli::try_parse_from(["arferry", "ls", "--runtime", "opencode"]).unwrap_err();
+    #[test]
+    fn session_ls_only_knows_agy_for_now() {
+        let cli =
+            Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "agy"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Session {
+                command: SessionCommand::Ls { json: false, .. }
+            }
+        ));
+
+        let alias_cli =
+            Cli::try_parse_from(["arferry", "sessions", "ls", "--json"]).expect("alias parse");
+        assert!(matches!(
+            alias_cli.command,
+            Command::Session {
+                command: SessionCommand::Ls { json: true, .. }
+            }
+        ));
+
+        let err =
+            Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "opencode"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
     }
 }
