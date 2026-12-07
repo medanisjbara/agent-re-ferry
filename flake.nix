@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    # Rust build layer: dependency/source split and clippy/fmt/test as checks.
+    crane.url = "github:ipetkov/crane";
+
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -14,6 +18,7 @@
     {
       self,
       nixpkgs,
+      crane,
       rust-overlay,
       nix-systems,
     }:
@@ -28,35 +33,47 @@
               inherit system;
               overlays = [ (import rust-overlay) ];
             };
-            # The Rust toolchain comes from rust-toolchain.toml, never from here.
+            # The Rust toolchain comes from rust-toolchain.toml, never from here,
+            # and crane is pinned to that same derivation.
             rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-            rustPlatform = pkgs.makeRustPlatform {
-              cargo = rust;
-              rustc = rust;
-            };
+            craneLib = (crane.mkLib pkgs).overrideToolchain rust;
+
             version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+
+            commonArgs = {
+              pname = "arferry";
+              inherit version;
+              src = ./.;
+              strictDeps = true;
+            };
+
+            # Compiled once per Cargo.lock, reused by the package and every check.
+            cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+
+            arferry = craneLib.buildPackage (commonArgs // { inherit cargoArtifacts; });
           }
         );
     in
     {
-      packages = forAllSystems (
-        { pkgs, rustPlatform, version, ... }:
-        let
-          arferry = rustPlatform.buildRustPackage {
-            pname = "arferry";
-            inherit version;
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            meta = {
-              description = "Move an agent's continuity across runtimes";
-              mainProgram = "arferry";
-            };
-          };
-        in
+      packages = forAllSystems ({ arferry, ... }: {
+        inherit arferry;
+        default = arferry;
+      });
+
+      checks = forAllSystems (
+        { pkgs, craneLib, commonArgs, cargoArtifacts, ... }:
         {
-          inherit arferry;
-          default = arferry;
+          clippy = craneLib.cargoClippy (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+            }
+          );
+          fmt = craneLib.cargoFmt {
+            inherit (commonArgs) pname version src;
+          };
+          test = craneLib.cargoTest (commonArgs // { inherit cargoArtifacts; });
         }
       );
 
