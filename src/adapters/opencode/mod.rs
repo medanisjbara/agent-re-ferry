@@ -6,14 +6,17 @@
 //! `opencode.db` directly works globally, includes subagent/child sessions, and
 //! does not require an OpenCode server to be running.
 
+pub mod transcript;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::model::{Runtime, Session, Source};
+use crate::transcript::Digest;
 
 /// Overrides the OpenCode data root (used by tests and custom setups).
 pub const HOME_ENV: &str = "ARFERRY_OPENCODE_HOME";
@@ -46,6 +49,19 @@ impl Store {
 
     fn db_path(&self) -> PathBuf {
         self.root.join("opencode.db")
+    }
+
+    pub fn digest(&self, id_or_prefix: &str, options: transcript::ReduceOptions) -> Result<Digest> {
+        let db = self.db_path();
+        if !db.exists() {
+            bail!(
+                "no opencode store at {} (set {HOME_ENV} to point at another one)",
+                self.root.display()
+            );
+        }
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {}", db.display()))?;
+        transcript::digest_session(&conn, id_or_prefix, options)
     }
 }
 
@@ -202,6 +218,17 @@ mod tests {
                 time_created integer not null default 0,
                 time_updated integer not null default 0,
                 data text not null default '{}'
+            );
+            create table session_part (
+                message_id text not null,
+                session_id text not null,
+                ordinal integer not null,
+                type text not null,
+                call_id text,
+                time_created integer not null default 0,
+                time_updated integer not null default 0,
+                data text not null,
+                primary key (message_id, ordinal)
             );",
         )
         .expect("schema");
@@ -325,5 +352,168 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sessions = Store::at(dir.path()).list().expect("list");
         assert!(sessions.is_empty());
+    }
+
+    #[test]
+    fn digest_drops_reasoning_and_reduces_both_part_layouts() {
+        use crate::transcript::EventKind;
+        use serde_json::json;
+
+        let dir = store_with(&[Row {
+            id: "ses_abc123456789",
+            title: Some("Demo"),
+            directory: "/home/u/repos/proj",
+            updated_ms: 1_796_660_000_000,
+            parent_id: None,
+            idle_outcome: Some("succeeded"),
+            archived_ms: None,
+            messages: 0,
+        }]);
+        let conn = Connection::open(dir.path().join("opencode.db")).expect("open");
+
+        let msgs = [
+            ("m1", "user", 1, json!({"text": "fix the bug"}).to_string()),
+            (
+                "m2",
+                "system",
+                2,
+                json!({"text": "<env>noise</env>"}).to_string(),
+            ),
+            (
+                "m3",
+                "synthetic",
+                3,
+                json!({
+                    "metadata": {"peerMessage": {"fromEndpointId": "ses_peer"}},
+                    "text": "[peer] heads up"
+                })
+                .to_string(),
+            ),
+            // Older inline assistant message
+            (
+                "m4",
+                "assistant",
+                4,
+                json!({
+                    "content": [
+                        {"type": "reasoning", "text": "a".repeat(500)},
+                        {"type": "tool", "name": "read", "state": {
+                            "status": "completed",
+                            "input": {"path": "/tmp/foo.rs"},
+                            "content": [{"type": "text", "text": "x".repeat(300)}]
+                        }},
+                        {"type": "text", "text": "read it"}
+                    ]
+                })
+                .to_string(),
+            ),
+            // Newer session_part assistant message + error
+            (
+                "m5",
+                "assistant",
+                5,
+                json!({"error": {"type": "provider.free-limit", "message": "limit reached"}})
+                    .to_string(),
+            ),
+            ("m6", "idle", 6, json!({"outcome": "failed"}).to_string()),
+            (
+                "m7",
+                "compaction",
+                7,
+                json!({"summary": "## Objective\nFixed it"}).to_string(),
+            ),
+        ];
+
+        for (id, kind, seq, data) in msgs {
+            conn.execute(
+                "insert into session_message (id, session_id, type, seq, time_created, data)
+                 values (?1, 'ses_abc123456789', ?2, ?3, 1796660000000, ?4)",
+                params![id, kind, seq, data],
+            )
+            .expect("insert msg");
+        }
+        conn.execute(
+            "insert into session_part (message_id, session_id, ordinal, type, data)
+             values ('m5', 'ses_abc123456789', 0, 'reasoning', ?1)",
+            params![json!({"type": "reasoning", "text": "hidden thought"}).to_string()],
+        )
+        .expect("insert part 0");
+        conn.execute(
+            "insert into session_part (message_id, session_id, ordinal, type, data)
+             values ('m5', 'ses_abc123456789', 1, 'text', ?1)",
+            params![json!({"type": "text", "text": "working on it"}).to_string()],
+        )
+        .expect("insert part 1");
+
+        let digest = Store::at(dir.path())
+            .digest(
+                "ses_abc123",
+                transcript::ReduceOptions {
+                    max_tool_input_chars: 200,
+                    max_tool_output_chars: 40,
+                },
+            )
+            .expect("digest");
+
+        assert_eq!(digest.session_id, "ses_abc123456789");
+        assert_eq!(digest.stats.reasoning_dropped, 2);
+        assert_eq!(digest.stats.system_dropped, 1);
+        assert_eq!(digest.stats.idle_dropped, 1);
+        assert_eq!(digest.stats.tool_outputs_truncated, 1);
+        assert!(digest.stats.reduced_bytes < digest.stats.raw_bytes);
+
+        let kinds: Vec<EventKind> = digest.events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                EventKind::User,
+                EventKind::Peer,
+                EventKind::ToolCall,
+                EventKind::Assistant,
+                EventKind::Assistant,
+                EventKind::Error,
+                EventKind::Compaction,
+            ]
+        );
+        let tool = digest.events[2].tool.as_ref().expect("tool");
+        assert_eq!(tool.paths, ["/tmp/foo.rs"]);
+        assert!(tool.output.as_deref().unwrap().contains("…(+260 chars)"));
+    }
+
+    #[test]
+    fn digest_rejects_missing_or_ambiguous_prefixes() {
+        let dir = store_with(&[
+            Row {
+                id: "ses_aaa111",
+                title: Some("A"),
+                directory: "/tmp",
+                updated_ms: 100,
+                parent_id: None,
+                idle_outcome: None,
+                archived_ms: None,
+                messages: 0,
+            },
+            Row {
+                id: "ses_aaa222",
+                title: Some("B"),
+                directory: "/tmp",
+                updated_ms: 200,
+                parent_id: None,
+                idle_outcome: None,
+                archived_ms: None,
+                messages: 0,
+            },
+        ]);
+
+        let store = Store::at(dir.path());
+        let missing = store
+            .digest("ses_zzz", transcript::ReduceOptions::default())
+            .unwrap_err();
+        assert!(missing.to_string().contains("no opencode session"));
+
+        let ambig = store
+            .digest("ses_aaa", transcript::ReduceOptions::default())
+            .unwrap_err();
+        assert!(ambig.to_string().contains("ambiguous session prefix"));
     }
 }
