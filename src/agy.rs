@@ -1,0 +1,380 @@
+//! Read-only view of an agy (Antigravity CLI) store.
+//!
+//! The store lives in `~/.gemini/antigravity-cli` unless `ARFERRY_AGY_HOME` says
+//! otherwise. `conversation_summaries.db` is the authoritative index: it is what
+//! the `/resume` picker reads, and it already knows about subagent conversations
+//! through `parent_conversation_id`. `cache/last_conversations.json` is consulted
+//! only to mark the conversation `agy -c` would resume in each workspace.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use rusqlite::{Connection, OpenFlags};
+
+use crate::model::{Runtime, Session, Source};
+
+/// Overrides the agy store root (used by tests, and by anyone with a non-standard layout).
+pub const HOME_ENV: &str = "ARFERRY_AGY_HOME";
+
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// Root from `ARFERRY_AGY_HOME`, falling back to `$HOME/.gemini/antigravity-cli`.
+    pub fn from_env() -> Result<Self> {
+        let root = match std::env::var_os(HOME_ENV) {
+            Some(value) => PathBuf::from(value),
+            None => home_dir()?.join(".gemini").join("antigravity-cli"),
+        };
+        Ok(Self::at(root))
+    }
+
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn summaries_db(&self) -> PathBuf {
+        self.root.join("conversation_summaries.db")
+    }
+
+    fn last_conversations_json(&self) -> PathBuf {
+        self.root.join("cache").join("last_conversations.json")
+    }
+
+    /// Conversation ids that some workspace would resume with `agy -c`.
+    fn last_conversation_ids(&self) -> HashSet<String> {
+        let path = self.last_conversations_json();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return HashSet::new();
+        };
+        match serde_json::from_str::<HashMap<String, String>>(&raw) {
+            Ok(map) => map.into_values().collect(),
+            Err(err) => {
+                eprintln!("warning: ignoring unreadable {}: {err}", path.display());
+                HashSet::new()
+            }
+        }
+    }
+}
+
+impl Source for Store {
+    fn list(&self) -> Result<Vec<Session>> {
+        let db = self.summaries_db();
+        if !db.exists() {
+            eprintln!(
+                "warning: no agy store at {} (set {HOME_ENV} to point at another one)",
+                self.root.display()
+            );
+            return Ok(Vec::new());
+        }
+
+        let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {}", db.display()))?;
+
+        let mut stmt = conn
+            .prepare(
+                "select conversation_id, title, preview, step_count, last_modified_time,
+                        workspace_uris, status, parent_conversation_id, nesting_depth
+                 from conversation_summaries
+                 order by last_modified_time desc",
+            )
+            .with_context(|| format!("reading {}", db.display()))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(RawRow {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    preview: row.get(2)?,
+                    steps: row.get(3)?,
+                    updated_at: row.get(4)?,
+                    workspace_uris: row.get(5)?,
+                    status: row.get(6)?,
+                    parent: row.get(7)?,
+                    depth: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .with_context(|| format!("reading {}", db.display()))?;
+
+        let last_ids = self.last_conversation_ids();
+        Ok(rows
+            .into_iter()
+            .map(|row| row.into_session(&last_ids))
+            .collect())
+    }
+}
+
+struct RawRow {
+    id: String,
+    title: Option<String>,
+    preview: Option<String>,
+    steps: Option<i64>,
+    updated_at: Option<String>,
+    workspace_uris: Option<String>,
+    status: Option<String>,
+    parent: Option<String>,
+    depth: Option<i64>,
+}
+
+impl RawRow {
+    fn into_session(self, last_ids: &HashSet<String>) -> Session {
+        let parent = self.parent.filter(|p| !p.is_empty() && *p != self.id);
+        let last_for_workspace = last_ids.contains(&self.id);
+        Session {
+            runtime: Runtime::Agy,
+            title: self.title.filter(|t| !t.trim().is_empty()),
+            preview: self.preview.filter(|p| !p.trim().is_empty()),
+            workspace: self.workspace_uris.as_deref().and_then(workspace_from_uris),
+            updated_at: self.updated_at.as_deref().and_then(parse_timestamp),
+            steps: self.steps.unwrap_or(0).max(0) as u32,
+            depth: self.depth.unwrap_or(0).max(0) as u32,
+            status: self.status.unwrap_or_default(),
+            id: self.id,
+            parent,
+            last_for_workspace,
+        }
+    }
+}
+
+/// First `file://` entry of the JSON `workspace_uris` column, as a path.
+fn workspace_from_uris(raw: &str) -> Option<PathBuf> {
+    let uris: Vec<String> = serde_json::from_str(raw).ok()?;
+    let uri = uris.first()?;
+    let path = uri.strip_prefix("file://")?;
+    Some(PathBuf::from(percent_decode(path)))
+}
+
+/// agy writes `2026-12-07 20:42:18.34241773+00:00`; be lenient about the rest.
+fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(raw) {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    if let Ok(parsed) = DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f%:z") {
+        return Some(parsed.with_timezone(&Utc));
+    }
+    NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f")
+        .ok()
+        .map(|naive| naive.and_utc())
+}
+
+/// Minimal percent-decoding for `file://` URIs: only `%XX` sequences appear in paths.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME is not set; set ARFERRY_AGY_HOME instead")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+    use std::path::Path;
+
+    struct Row<'a> {
+        id: &'a str,
+        title: &'a str,
+        steps: i64,
+        updated: &'a str,
+        workspace: &'a str,
+        parent: &'a str,
+        depth: i64,
+    }
+
+    fn store_with(rows: &[Row<'_>]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("conversation_summaries.db");
+        let conn = Connection::open(db).expect("create db");
+        conn.execute_batch(
+            "create table conversation_summaries (
+                conversation_id text primary key,
+                title text not null default '',
+                preview text not null default '',
+                step_count integer not null default 0,
+                last_modified_time datetime not null,
+                workspace_uris text not null,
+                status text not null default '',
+                parent_conversation_id text not null default '',
+                nesting_depth integer not null default 0
+            );",
+        )
+        .expect("schema");
+        for row in rows {
+            conn.execute(
+                "insert into conversation_summaries
+                 (conversation_id, title, preview, step_count, last_modified_time,
+                  workspace_uris, status, parent_conversation_id, nesting_depth)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    row.id,
+                    row.title,
+                    "",
+                    row.steps,
+                    row.updated,
+                    row.workspace,
+                    "CASCADE_RUN_STATUS_IDLE",
+                    row.parent,
+                    row.depth,
+                ],
+            )
+            .expect("insert");
+        }
+        dir
+    }
+
+    fn store_with_last(rows: &[Row<'_>], last: &str) -> tempfile::TempDir {
+        let dir = store_with(rows);
+        std::fs::create_dir_all(dir.path().join("cache")).expect("cache dir");
+        std::fs::write(dir.path().join("cache/last_conversations.json"), last).expect("last json");
+        dir
+    }
+
+    #[test]
+    fn lists_sessions_newest_first() {
+        let dir = store_with(&[
+            Row {
+                id: "older",
+                title: "Older",
+                steps: 10,
+                updated: "2026-12-01 10:00:00+00:00",
+                workspace: "[\"file:///home/u/proj\"]",
+                parent: "",
+                depth: 0,
+            },
+            Row {
+                id: "newer",
+                title: "Newer",
+                steps: 20,
+                updated: "2026-12-07 10:00:00+00:00",
+                workspace: "[\"file:///home/u/proj\"]",
+                parent: "",
+                depth: 0,
+            },
+        ]);
+
+        let sessions = Store::at(dir.path()).list().expect("list");
+
+        assert_eq!(
+            sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["newer", "older"]
+        );
+        assert_eq!(sessions[0].steps, 20);
+        assert_eq!(
+            sessions[0].workspace.as_deref(),
+            Some(Path::new("/home/u/proj"))
+        );
+        assert!(sessions[0].updated_at.is_some());
+    }
+
+    #[test]
+    fn keeps_parent_links_and_marks_the_workspace_last() {
+        let dir = store_with_last(
+            &[
+                Row {
+                    id: "root",
+                    title: "Root",
+                    steps: 100,
+                    updated: "2026-12-02 10:00:00+00:00",
+                    workspace: "[\"file:///home/u/proj\"]",
+                    parent: "",
+                    depth: 0,
+                },
+                Row {
+                    id: "child",
+                    title: "",
+                    steps: 5,
+                    updated: "2026-12-03 10:00:00+00:00",
+                    workspace: "[\"file:///home/u/proj\"]",
+                    parent: "root",
+                    depth: 1,
+                },
+            ],
+            r#"{"/home/u/proj": "child"}"#,
+        );
+
+        let sessions = Store::at(dir.path()).list().expect("list");
+        let child = sessions.iter().find(|s| s.id == "child").expect("child");
+
+        assert_eq!(child.parent.as_deref(), Some("root"));
+        assert_eq!(child.depth, 1);
+        assert!(child.last_for_workspace);
+        assert_eq!(child.label(), "(subagent)");
+        assert!(
+            !sessions
+                .iter()
+                .find(|s| s.id == "root")
+                .unwrap()
+                .last_for_workspace
+        );
+    }
+
+    #[test]
+    fn a_missing_store_is_empty_not_fatal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sessions = Store::at(dir.path()).list().expect("list");
+        assert!(sessions.is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_last_map_only_loses_the_marker() {
+        let dir = store_with_last(
+            &[Row {
+                id: "root",
+                title: "Root",
+                steps: 1,
+                updated: "2026-12-02 10:00:00+00:00",
+                workspace: "[\"file:///home/u/proj\"]",
+                parent: "",
+                depth: 0,
+            }],
+            "not json at all",
+        );
+
+        let sessions = Store::at(dir.path()).list().expect("list");
+        assert_eq!(sessions.len(), 1);
+        assert!(!sessions[0].last_for_workspace);
+    }
+
+    #[test]
+    fn decodes_percent_encoded_workspaces() {
+        assert_eq!(
+            workspace_from_uris("[\"file:///home/u/my%20proj\"]").as_deref(),
+            Some(Path::new("/home/u/my proj"))
+        );
+        assert_eq!(workspace_from_uris("[\"https://example.com\"]"), None);
+        assert_eq!(workspace_from_uris("[]"), None);
+    }
+}
