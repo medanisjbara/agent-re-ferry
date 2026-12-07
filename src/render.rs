@@ -8,16 +8,102 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::model::{Runtime, Session};
+use crate::transcript::{Digest, EventKind};
 
 const MAX_TITLE: usize = 64;
 const MAX_WORKSPACE: usize = 28;
 const SHORT_ID: usize = 8;
 
-pub fn json(sessions: &[Session]) -> Result<()> {
+pub fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
     let mut out = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, sessions)?;
+    serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     Ok(())
+}
+
+pub fn digest_text(digest: &Digest) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "session: {} ({})",
+        digest.session_id,
+        digest.runtime.as_str()
+    )?;
+    if let Some(title) = &digest.title {
+        writeln!(out, "title:   {title}")?;
+    }
+    if let Some(workspace) = &digest.workspace {
+        writeln!(out, "workdir: {}", workspace.display())?;
+    }
+    let stats = &digest.stats;
+    writeln!(
+        out,
+        "reduced: {} -> {} (-{:.1}%) · {} events · dropped {} reasoning ({}), {} idle, {} system · truncated {} tool inputs, {} tool outputs",
+        human_bytes(stats.raw_bytes),
+        human_bytes(stats.reduced_bytes),
+        stats.reduction_percent(),
+        digest.events.len(),
+        stats.reasoning_dropped,
+        human_bytes(stats.reasoning_bytes),
+        stats.idle_dropped,
+        stats.system_dropped,
+        stats.tool_inputs_truncated,
+        stats.tool_outputs_truncated,
+    )?;
+    writeln!(out, "{}", "-".repeat(80))?;
+
+    for event in &digest.events {
+        let ts = event
+            .ts
+            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|| "-".to_owned());
+        match event.kind {
+            EventKind::ToolCall => {
+                if let Some(tool) = &event.tool {
+                    writeln!(out, "\n[{ts}] [TOOL {} ({})]", tool.name, tool.status)?;
+                    if let Some(cmd) = &tool.command {
+                        writeln!(out, "  cmd: {cmd}")?;
+                    }
+                    if !tool.paths.is_empty() {
+                        writeln!(out, "  paths: {}", tool.paths.join(", "))?;
+                    }
+                    if let Some(input) = &tool.input
+                        && tool.command.is_none()
+                    {
+                        writeln!(out, "  input: {input}")?;
+                    }
+                    if let Some(err) = &tool.error {
+                        writeln!(out, "  error: {err}")?;
+                    }
+                    if let Some(output) = &tool.output {
+                        for line in output.lines() {
+                            writeln!(out, "  | {line}")?;
+                        }
+                    }
+                }
+            }
+            _ => {
+                writeln!(out, "\n[{ts}] [{}]", event.kind.label())?;
+                if let Some(text) = &event.text {
+                    writeln!(out, "{text}")?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn human_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 pub fn table(sessions: &[Session]) -> Result<()> {

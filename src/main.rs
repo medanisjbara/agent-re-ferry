@@ -3,8 +3,9 @@
 mod adapters;
 mod model;
 mod render;
+mod transcript;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use model::Source;
 
@@ -36,6 +37,20 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Emit a deterministically reduced transcript for a session.
+    Digest {
+        /// Session id or unique prefix.
+        id: String,
+        /// Runtime owning the session (inferred from `ses_` prefix when omitted).
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
+        /// Maximum characters kept per tool output block.
+        #[arg(long, default_value_t = 400)]
+        max_tool_output: usize,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -64,6 +79,45 @@ fn main() -> Result<()> {
                 render::json(&sessions)
             } else {
                 render::table(&sessions)
+            }
+        }
+        Command::Session {
+            command:
+                SessionCommand::Digest {
+                    id,
+                    runtime,
+                    max_tool_output,
+                    json,
+                },
+        } => {
+            let target = match runtime {
+                Some(RuntimeArg::OpenCode) => RuntimeArg::OpenCode,
+                Some(RuntimeArg::Agy) => {
+                    bail!("agy transcript decoding is not implemented yet");
+                }
+                None if id.starts_with("ses_") => RuntimeArg::OpenCode,
+                None => {
+                    bail!(
+                        "cannot infer runtime for '{id}' (agy transcript decoding is not implemented yet; pass --runtime opencode for an OpenCode session)"
+                    );
+                }
+            };
+
+            let digest = match target {
+                RuntimeArg::OpenCode => {
+                    let options = adapters::opencode::transcript::ReduceOptions {
+                        max_tool_output_chars: max_tool_output,
+                        ..Default::default()
+                    };
+                    adapters::opencode::Store::from_env()?.digest(&id, options)?
+                }
+                RuntimeArg::Agy => unreachable!("handled above"),
+            };
+
+            if json {
+                render::json(&digest)
+            } else {
+                render::digest_text(&digest)
             }
         }
     }
@@ -156,5 +210,31 @@ mod tests {
         let err =
             Cli::try_parse_from(["arferry", "session", "ls", "--runtime", "claude"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
+    }
+
+    #[test]
+    fn session_digest_parses_id_and_flags() {
+        let cli = Cli::try_parse_from([
+            "arferry",
+            "session",
+            "digest",
+            "ses_daed8e46",
+            "--max-tool-output",
+            "250",
+            "--json",
+        ])
+        .expect("parse");
+
+        assert!(matches!(
+            cli.command,
+            Command::Session {
+                command: SessionCommand::Digest {
+                    id,
+                    runtime: None,
+                    max_tool_output: 250,
+                    json: true,
+                }
+            } if id == "ses_daed8e46"
+        ));
     }
 }
