@@ -6,6 +6,8 @@
 //! through `parent_conversation_id`. `cache/last_conversations.json` is consulted
 //! only to mark the conversation `agy -c` would resume in each workspace.
 
+pub mod transcript;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -14,6 +16,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::model::{Runtime, Session, Source};
+use crate::transcript::{Digest, ReduceOptions};
 
 /// Overrides the agy store root (used by tests, and by anyone with a non-standard layout).
 pub const HOME_ENV: &str = "ARFERRY_AGY_HOME";
@@ -45,6 +48,10 @@ impl Store {
 
     fn last_conversations_json(&self) -> PathBuf {
         self.root.join("cache").join("last_conversations.json")
+    }
+
+    pub fn digest(&self, id_or_prefix: &str, options: ReduceOptions) -> Result<Digest> {
+        transcript::digest_conversation(&self.root, id_or_prefix, options)
     }
 
     /// Conversation ids that some workspace would resume with `agy -c`.
@@ -372,5 +379,144 @@ mod tests {
         );
         assert_eq!(workspace_from_uris("[\"https://example.com\"]"), None);
         assert_eq!(workspace_from_uris("[]"), None);
+    }
+
+    #[test]
+    fn digest_decodes_user_tool_thinking_checkpoint_and_errors() {
+        use crate::transcript::EventKind;
+        use serde_json::json;
+
+        let dir = store_with(&[Row {
+            id: "2e0b8152-905d-4dfb-bf54-c2bb35a346cd",
+            title: "Cloudflare CLI",
+            steps: 6,
+            updated: "2026-12-07 10:00:00+00:00",
+            workspace: "[\"file:///home/u/proj\"]",
+            parent: "",
+            depth: 0,
+        }]);
+        let logs = dir
+            .path()
+            .join("brain/2e0b8152-905d-4dfb-bf54-c2bb35a346cd/.system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("logs dir");
+
+        let lines = [
+            json!({
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "created_at": "2026-12-07T10:00:00Z",
+                "content": "<USER_REQUEST>\ncan you use `cf` ?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"
+            }),
+            json!({
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-07T10:00:01Z",
+                "thinking": "secret internal reasoning ".repeat(20),
+                "tool_calls": [{
+                    "name": "run_command",
+                    "args": {"CommandLine": "\"which cf\"", "WaitMsBeforeAsync": "5000"}
+                }]
+            }),
+            json!({
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-07T10:00:02Z",
+                "content": "Created At: 2026-12-07T10:00:02Z\nCompleted At: 2026-12-07T10:00:02Z\nCommand exited with code 1.\n\nnot found"
+            }),
+            json!({
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-07T10:00:03Z",
+                "content": "cf is not installed."
+            }),
+            json!({
+                "step_index": 4,
+                "type": "CHECKPOINT",
+                "created_at": "2026-12-07T10:00:04Z",
+                "content": "# Resuming from a compaction\nSummary here"
+            }),
+            json!({
+                "step_index": 5,
+                "type": "ERROR_MESSAGE",
+                "created_at": "2026-12-07T10:00:05Z",
+                "error": "API error: offline"
+            }),
+            json!({
+                "step_index": 6,
+                "type": "FUTURE_STEP_TYPE",
+                "created_at": "2026-12-07T10:00:06Z"
+            }),
+        ];
+        let body = lines
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(logs.join("transcript.jsonl"), body).expect("write transcript");
+
+        let digest = Store::at(dir.path())
+            .digest("2e0b8152", ReduceOptions::default())
+            .expect("digest");
+
+        assert_eq!(digest.session_id, "2e0b8152-905d-4dfb-bf54-c2bb35a346cd");
+        assert_eq!(digest.stats.reasoning_dropped, 1);
+        assert_eq!(digest.events.len(), 6);
+        assert_eq!(digest.events[0].kind, EventKind::User);
+        assert_eq!(digest.events[0].text.as_deref(), Some("can you use `cf` ?"));
+
+        let tool = digest.events[1].tool.as_ref().expect("tool");
+        assert_eq!(tool.name, "run_command");
+        assert_eq!(tool.status, "error");
+        assert_eq!(tool.command.as_deref(), Some("which cf"));
+        assert!(!tool.output.as_deref().unwrap().contains("Created At:"));
+
+        assert_eq!(digest.events[2].kind, EventKind::Assistant);
+        assert_eq!(digest.events[3].kind, EventKind::Compaction);
+        assert_eq!(digest.events[4].kind, EventKind::Error);
+        assert_eq!(
+            digest.events[5].text.as_deref(),
+            Some("[unknown step_type=FUTURE_STEP_TYPE]")
+        );
+    }
+
+    #[test]
+    fn digest_rejects_missing_and_ambiguous_agy_prefixes() {
+        let dir = store_with(&[
+            Row {
+                id: "aaaa1111-0000",
+                title: "A",
+                steps: 1,
+                updated: "2026-12-01 10:00:00+00:00",
+                workspace: "[]",
+                parent: "",
+                depth: 0,
+            },
+            Row {
+                id: "aaaa2222-0000",
+                title: "B",
+                steps: 1,
+                updated: "2026-12-02 10:00:00+00:00",
+                workspace: "[]",
+                parent: "",
+                depth: 0,
+            },
+        ]);
+
+        let store = Store::at(dir.path());
+        assert!(
+            store
+                .digest("bbbb", ReduceOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("no agy conversation")
+        );
+        assert!(
+            store
+                .digest("aaaa", ReduceOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous agy conversation prefix")
+        );
     }
 }

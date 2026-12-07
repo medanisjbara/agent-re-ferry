@@ -5,7 +5,7 @@ mod model;
 mod render;
 mod transcript;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use model::Source;
 
@@ -41,7 +41,7 @@ enum SessionCommand {
     Digest {
         /// Session id or unique prefix.
         id: String,
-        /// Runtime owning the session (inferred from `ses_` prefix when omitted).
+        /// Runtime owning the session (inferred from id format when omitted).
         #[arg(long, value_enum)]
         runtime: Option<RuntimeArg>,
         /// Maximum characters kept per tool output block.
@@ -91,27 +91,20 @@ fn main() -> Result<()> {
                 },
         } => {
             let target = match runtime {
-                Some(RuntimeArg::OpenCode) => RuntimeArg::OpenCode,
-                Some(RuntimeArg::Agy) => {
-                    bail!("agy transcript decoding is not implemented yet");
-                }
+                Some(explicit) => explicit,
                 None if id.starts_with("ses_") => RuntimeArg::OpenCode,
-                None => {
-                    bail!(
-                        "cannot infer runtime for '{id}' (agy transcript decoding is not implemented yet; pass --runtime opencode for an OpenCode session)"
-                    );
-                }
+                None => RuntimeArg::Agy,
             };
 
+            let options = transcript::ReduceOptions {
+                max_tool_output_chars: max_tool_output,
+                ..Default::default()
+            };
             let digest = match target {
                 RuntimeArg::OpenCode => {
-                    let options = adapters::opencode::transcript::ReduceOptions {
-                        max_tool_output_chars: max_tool_output,
-                        ..Default::default()
-                    };
                     adapters::opencode::Store::from_env()?.digest(&id, options)?
                 }
-                RuntimeArg::Agy => unreachable!("handled above"),
+                RuntimeArg::Agy => adapters::agy::Store::from_env()?.digest(&id, options)?,
             };
 
             if json {
