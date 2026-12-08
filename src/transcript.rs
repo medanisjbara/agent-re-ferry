@@ -221,6 +221,16 @@ pub fn summarize_input(
     Some(short)
 }
 
+/// Deterministic 64-bit FNV-1a fingerprint over raw bytes.
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Deterministic 64-bit FNV-1a content fingerprint for cursor verification across runs.
 pub fn event_hash(event: &Event) -> String {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;

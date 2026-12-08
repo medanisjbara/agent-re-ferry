@@ -145,7 +145,7 @@ fn write_events(out: &mut impl Write, events: &[Event]) -> Result<()> {
     Ok(())
 }
 
-fn human_bytes(bytes: usize) -> String {
+pub(crate) fn human_bytes(bytes: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;
