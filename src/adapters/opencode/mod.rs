@@ -162,6 +162,7 @@ impl RawRow {
             last_for_workspace: false,
             owners: Vec::new(),
             archived: self.archived,
+            hygiene: None,
         }
     }
 }

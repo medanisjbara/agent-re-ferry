@@ -586,6 +586,7 @@ pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
                 if session.archived { "~" } else { "" }
             ),
             agent: agent_label(&session.owners),
+            state: session.hygiene.clone().unwrap_or_default(),
             workspace: truncate(
                 &short_workspace(session.workspace.as_deref()),
                 MAX_WORKSPACE,
@@ -605,18 +606,33 @@ pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
     let id_width = width(&rows, |row| &row.id).max("ID".len());
     let agent_width = width(&rows, |row| &row.agent).max("AGENT".len());
     let workspace_width = width(&rows, |row| &row.workspace).max("WORKSPACE".len());
+    let show_state = rows.iter().any(|row| !row.state.is_empty());
+    let state_width = rows
+        .iter()
+        .map(|row| row.state.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("STATE".len());
 
-    writeln!(
+    write!(
         out,
         "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:agent_width$}  {:workspace_width$}  TITLE",
         "RUNTIME", "AGE", "STEPS", "ID", "AGENT", "WORKSPACE"
     )?;
+    if show_state {
+        write!(out, "  {:state_width$}", "STATE")?;
+    }
+    writeln!(out)?;
     for row in &rows {
-        writeln!(
+        write!(
             out,
             "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:agent_width$}  {:workspace_width$}  {}",
             row.runtime, row.age, row.steps, row.id, row.agent, row.workspace, row.title
         )?;
+        if show_state {
+            write!(out, "  {:state_width$}", row.state)?;
+        }
+        writeln!(out)?;
     }
 
     let subagents = sessions.len() - root_count;
@@ -924,6 +940,7 @@ struct Row {
     steps: String,
     id: String,
     agent: String,
+    state: String,
     workspace: String,
     title: String,
 }
@@ -1052,6 +1069,7 @@ mod tests {
             last_for_workspace: last,
             owners: Vec::new(),
             archived: false,
+            hygiene: None,
         }
     }
 

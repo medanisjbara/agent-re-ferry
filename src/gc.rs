@@ -25,6 +25,7 @@ pub struct Options {
     pub unlinked: bool,
     pub archived: bool,
     pub include_active: bool,
+    pub duplicates: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +71,19 @@ pub fn plan(options: &Options) -> Result<Plan> {
         })
         .collect();
 
+    // Aborted retries are dead weight even when no agent owns them.
+    let mut suggested: HashSet<(Runtime, String)> = HashSet::new();
+    if options.duplicates {
+        let suggestions = crate::hygiene::detect(&sessions, |runtime, id| {
+            digest(runtime, id, ReduceOptions::default())
+        })?;
+        for suggestion in &suggestions {
+            for id in &suggestion.aborted {
+                suggested.insert((suggestion.runtime, id.clone()));
+            }
+        }
+    }
+
     let mut plan = Plan::default();
     for session in sessions {
         if session.archived && !options.archived {
@@ -77,6 +91,22 @@ pub fn plan(options: &Options) -> Result<Plan> {
         }
         if parents.contains(&(session.runtime, session.id.clone())) {
             plan.skipped_with_children += 1;
+            continue;
+        }
+        if suggested.contains(&(session.runtime, session.id.clone())) {
+            let owned = owners
+                .get(&(session.runtime, session.id.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let snapshot = snapshots
+                .get(&(session.runtime, session.id.clone()))
+                .cloned();
+            plan.candidates.push(Candidate {
+                session,
+                owners: owned,
+                snapshot,
+                reason: "aborted retry",
+            });
             continue;
         }
         let owned = owners
@@ -143,10 +173,14 @@ pub fn apply(candidates: &[Candidate]) -> Result<Report> {
     Ok(report)
 }
 
+fn digest(runtime: Runtime, id: &str, options: ReduceOptions) -> Result<transcript::Digest> {
+    match runtime {
+        Runtime::OpenCode => opencode::Store::from_env()?.digest(id, options),
+        Runtime::Agy => agy::Store::from_env()?.digest(id, options),
+    }
+}
+
 /// Digest without display truncation: this may become the only copy.
 fn digest_full(runtime: Runtime, id: &str) -> Result<transcript::Digest> {
-    match runtime {
-        Runtime::OpenCode => opencode::Store::from_env()?.digest(id, ReduceOptions::snapshot()),
-        Runtime::Agy => agy::Store::from_env()?.digest(id, ReduceOptions::snapshot()),
-    }
+    digest(runtime, id, ReduceOptions::snapshot())
 }
