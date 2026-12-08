@@ -4,6 +4,7 @@ mod adapters;
 mod artifact;
 mod gc;
 mod handoff;
+mod hygiene;
 mod ledger;
 mod model;
 mod paths;
@@ -66,6 +67,9 @@ enum Command {
         /// Also target sessions still attached to an agent (snapshot first).
         #[arg(long)]
         include_active: bool,
+        /// Also target aborted retries of a completed session.
+        #[arg(long)]
+        duplicates: bool,
         /// Emit the plan as JSON.
         #[arg(long)]
         json: bool,
@@ -374,6 +378,9 @@ enum SessionCommand {
         /// Include sessions the runtime has archived.
         #[arg(long)]
         archived: bool,
+        /// Mark aborted retry sessions (reads every listed transcript).
+        #[arg(long)]
+        duplicates: bool,
         /// Print full session IDs only, one per line.
         #[arg(short, long, conflicts_with = "json")]
         quiet: bool,
@@ -496,6 +503,7 @@ fn main() -> Result<()> {
             unlinked,
             archived,
             include_active,
+            duplicates,
             json,
         } => run_gc(
             apply,
@@ -503,6 +511,7 @@ fn main() -> Result<()> {
             unlinked,
             archived,
             include_active,
+            duplicates,
             json,
         ),
         Command::Completion { shell } => {
@@ -635,6 +644,7 @@ fn run_gc(
     unlinked: bool,
     archived: bool,
     include_active: bool,
+    duplicates: bool,
     json: bool,
 ) -> Result<()> {
     let plan = gc::plan(&gc::Options {
@@ -642,6 +652,7 @@ fn run_gc(
         unlinked,
         archived,
         include_active,
+        duplicates,
     })?;
     if !apply {
         return if json {
@@ -1180,6 +1191,7 @@ fn run_session(command: SessionCommand) -> Result<()> {
             unlinked,
             agent,
             archived,
+            duplicates,
             quiet,
             json,
         } => {
@@ -1208,7 +1220,27 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 sessions.retain(|session| session.owners.iter().any(|owner| owner == name));
             }
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
-            let filtered = filter_sessions(sessions, all, limit, workspace.as_deref());
+            let mut filtered = filter_sessions(sessions, all, limit, workspace.as_deref());
+            if duplicates {
+                let suggestions = hygiene::detect(&filtered.sessions, |runtime, id| {
+                    digest_native_session(runtime, id, transcript::ReduceOptions::default())
+                })?;
+                let mut marks: HashMap<(Runtime, String), String> = HashMap::new();
+                for suggestion in &suggestions {
+                    for id in suggestion
+                        .aborted
+                        .iter()
+                        .chain(std::iter::once(&suggestion.completed))
+                    {
+                        if let Some(mark) = suggestion.mark(id) {
+                            marks.insert((suggestion.runtime, id.clone()), mark);
+                        }
+                    }
+                }
+                for session in &mut filtered.sessions {
+                    session.hygiene = marks.get(&(session.runtime, session.id.clone())).cloned();
+                }
+            }
             if json {
                 render::json(&filtered.sessions)
             } else if quiet {
@@ -1663,6 +1695,7 @@ mod tests {
                     unlinked: false,
                     agent: None,
                     archived: false,
+                    duplicates: false,
                     quiet: false,
                     json: false,
                 }
@@ -1694,6 +1727,7 @@ mod tests {
                     unlinked: false,
                     agent: None,
                     archived: false,
+                    duplicates: false,
                     quiet: true,
                     json: false,
                 }
@@ -1804,6 +1838,7 @@ mod tests {
             last_for_workspace: false,
             owners: Vec::new(),
             archived: false,
+            hygiene: None,
         }
     }
 

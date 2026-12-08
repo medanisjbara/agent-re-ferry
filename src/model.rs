@@ -53,6 +53,9 @@ pub struct Session {
     /// Hidden from the default listing by the runtime (`--archived` shows it).
     #[serde(skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// Retry/hygiene marker, computed on demand (`session ls --duplicates`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hygiene: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {

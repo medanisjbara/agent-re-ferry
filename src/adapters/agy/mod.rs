@@ -314,6 +314,7 @@ impl RawRow {
             last_for_workspace,
             owners: Vec::new(),
             archived: false,
+            hygiene: None,
         }
     }
 }
