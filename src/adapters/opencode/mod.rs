@@ -133,6 +133,7 @@ impl RawRow {
             depth: 0,
             status: self.idle_outcome.unwrap_or_default(),
             last_for_workspace: false,
+            owners: Vec::new(),
         }
     }
 }
