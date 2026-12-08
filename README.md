@@ -91,6 +91,14 @@ keystroke and one moment of attention. A dry-run plan is always available.
 Early, pre-1.0. The CLI and the ledger schema can still change between releases; the
 ledger is migrated automatically when arferry opens an older one.
 
+## Versioning
+
+Releases follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html), and notable
+changes are recorded in [CHANGELOG.md](CHANGELOG.md) following
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). While the major version is `0`,
+a minor release may change the CLI or the ledger schema; a patch release never
+intentionally does.
+
 ## License
 
 TBD.
