@@ -24,8 +24,13 @@ pub struct Context<'a> {
     pub max_tool_output: usize,
 }
 
+pub struct Rendered {
+    pub artifact_id: String,
+    pub markdown: String,
+}
+
 /// Renders the full handoff document. Deterministic for a fixed input.
-pub fn render(ctx: &Context<'_>) -> String {
+pub fn render(ctx: &Context<'_>) -> Rendered {
     let digest = ctx.digest;
 
     let mut body = String::new();
@@ -46,35 +51,43 @@ pub fn render(ctx: &Context<'_>) -> String {
     }
     write_accounting(&mut body, digest, ctx.max_tool_output);
 
-    let artifact = format!("hf_{:016x}", fnv1a(body.as_bytes()));
-
-    let mut md = String::new();
-    let _ = writeln!(md, "# Handoff · {}", ctx.detail.name);
-    md.push('\n');
-    let _ = writeln!(md, "- agent:      {} ({})", ctx.detail.name, ctx.detail.id);
+    let mut header = String::new();
+    let _ = writeln!(header, "# Handoff · {}", ctx.detail.name);
+    header.push('\n');
+    let _ = writeln!(
+        header,
+        "- agent:      {} ({})",
+        ctx.detail.name, ctx.detail.id
+    );
     if let Some(persona) = &ctx.detail.persona {
-        let _ = writeln!(md, "- persona:    {} ({})", persona.name, persona.id);
+        let _ = writeln!(header, "- persona:    {} ({})", persona.name, persona.id);
     }
     let _ = writeln!(
-        md,
+        header,
         "- target:     {}:{}",
         digest.target_runtime, digest.target_session_id
     );
     let _ = writeln!(
-        md,
+        header,
         "- unseen:     {} event(s) across {} hop(s)",
         digest.total_unseen_events,
         digest.hops.len()
     );
     let _ = writeln!(
-        md,
+        header,
         "- generated:  {}",
         ctx.generated_at.format("%Y-%m-%dT%H:%M:%SZ")
     );
-    let _ = writeln!(md, "- artifact:   {artifact}");
-    md.push('\n');
-    md.push_str(&body);
-    md
+
+    // The id covers everything except the id line itself.
+    let artifact_id = format!("hf_{:016x}", fnv1a(format!("{header}{body}").as_bytes()));
+    let _ = writeln!(header, "- artifact:   {artifact_id}");
+    header.push('\n');
+
+    Rendered {
+        artifact_id,
+        markdown: format!("{header}{body}"),
+    }
 }
 
 fn write_last_intent(md: &mut String, digest: &AgentDigest) {
@@ -367,12 +380,20 @@ mod tests {
         let first = render(&ctx);
         let second = render(&ctx);
 
-        assert_eq!(first, second, "same input must render identically");
-        assert!(first.starts_with("# Handoff · ferry-dev\n"));
-        assert!(first.contains("- target:     opencode:ses_target"));
-        assert!(first.contains("- artifact:   hf_"));
-        assert!(first.contains("## Last intent"));
-        assert!(first.contains("do the thing"));
+        assert_eq!(
+            first.markdown, second.markdown,
+            "same input must render identically"
+        );
+        assert_eq!(first.artifact_id, second.artifact_id);
+        assert!(first.markdown.starts_with("# Handoff · ferry-dev\n"));
+        assert!(first.markdown.contains("- target:     opencode:ses_target"));
+        assert!(
+            first
+                .markdown
+                .contains(&format!("- artifact:   {}", first.artifact_id))
+        );
+        assert!(first.markdown.contains("## Last intent"));
+        assert!(first.markdown.contains("do the thing"));
     }
 
     #[test]
@@ -390,25 +411,22 @@ mod tests {
 
         let a = render_with("one");
         let b = render_with("two");
-        assert_ne!(a, b);
-        assert_ne!(
-            a.lines().find(|l| l.contains("artifact:")),
-            b.lines().find(|l| l.contains("artifact:"))
-        );
+        assert_ne!(a.artifact_id, b.artifact_id);
+        assert_ne!(a.markdown, b.markdown);
     }
 
     #[test]
     fn empty_delta_says_so_and_still_renders() {
         let d = detail();
         let dig = digest(vec![hop(2, vec![])], 0);
-        let md = render(&Context {
+        let rendered = render(&Context {
             detail: &d,
             digest: &dig,
             generated_at: Utc::now(),
             max_tool_output: 400,
         });
-        assert!(md.contains("Nothing unseen"));
-        assert!(!md.contains("## Timeline"));
+        assert!(rendered.markdown.contains("Nothing unseen"));
+        assert!(!rendered.markdown.contains("## Timeline"));
     }
 
     #[test]
@@ -450,7 +468,8 @@ mod tests {
             digest: &dig,
             generated_at: Utc::now(),
             max_tool_output: 400,
-        });
+        })
+        .markdown;
 
         let loops = md
             .split("## Open loops")

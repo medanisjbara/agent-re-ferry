@@ -7,7 +7,9 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use crate::model::{AgentDetail, AgentSummary, Persona, PersonaDetail, Runtime, Session};
+use crate::model::{
+    AgentDetail, AgentSummary, DeliveryRecord, Persona, PersonaDetail, Runtime, Session,
+};
 use crate::transcript::{AgentDigest, Digest, Event, EventKind};
 
 const MAX_TITLE: usize = 64;
@@ -339,7 +341,7 @@ pub fn agent_diff_stat(digest: &AgentDigest) -> Result<()> {
     Ok(())
 }
 
-pub fn handoff_commit(digest: &AgentDigest) -> Result<()> {
+pub fn handoff_commit(digest: &AgentDigest, artifact_id: &str) -> Result<()> {
     let mut out = io::stdout().lock();
     writeln!(out, "agent:  {} ({})", digest.agent_name, digest.agent_id)?;
     writeln!(
@@ -363,6 +365,60 @@ pub fn handoff_commit(digest: &AgentDigest) -> Result<()> {
             hop.total_events
         )?;
     }
+    writeln!(
+        out,
+        "\nartifact: {artifact_id} (arferry agent handoff -C {} show {artifact_id})",
+        digest.agent_name
+    )?;
+    Ok(())
+}
+
+pub fn handoff_log(detail: &AgentDetail, deliveries: &[DeliveryRecord]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent:  {} ({})", detail.name, detail.id)?;
+    if deliveries.is_empty() {
+        writeln!(out, "\nno committed handoffs yet")?;
+        return Ok(());
+    }
+
+    let now = Utc::now();
+    let rows: Vec<(String, String, String, String, String)> = deliveries
+        .iter()
+        .map(|delivery| {
+            (
+                delivery.artifact_id.clone(),
+                age(Some(delivery.created_at), now),
+                format!(
+                    "{}:{}",
+                    delivery.target_runtime,
+                    short_id(&delivery.target_session_id)
+                ),
+                delivery.hops.len().to_string(),
+                delivery.events.to_string(),
+            )
+        })
+        .collect();
+
+    let artifact_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0).max(8);
+    let age_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max(3);
+    let target_w = rows.iter().map(|r| r.2.len()).max().unwrap_or(0).max(6);
+    let hops_w = rows.iter().map(|r| r.3.len()).max().unwrap_or(0).max(4);
+    let events_w = rows.iter().map(|r| r.4.len()).max().unwrap_or(0).max(6);
+
+    writeln!(out)?;
+    writeln!(
+        out,
+        "{:artifact_w$}  {:age_w$}  {:target_w$}  {:>hops_w$}  {:>events_w$}",
+        "ARTIFACT", "AGE", "TARGET", "HOPS", "EVENTS"
+    )?;
+    for (artifact, age, target, hops, events) in &rows {
+        writeln!(
+            out,
+            "{:artifact_w$}  {:age_w$}  {:target_w$}  {:>hops_w$}  {:>events_w$}",
+            artifact, age, target, hops, events
+        )?;
+    }
+    writeln!(out, "\n{} delivery(ies)", rows.len())?;
     Ok(())
 }
 

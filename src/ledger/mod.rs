@@ -14,12 +14,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::model::{
-    AgentDetail, AgentHop, AgentStatus, AgentSummary, CursorRecord, LedgerDump, Persona,
-    PersonaDetail, Runtime, SnapshotRecord,
+    AgentDetail, AgentHop, AgentStatus, AgentSummary, CursorRecord, DeliveryHop, DeliveryRecord,
+    LedgerDump, Persona, PersonaDetail, Runtime, SnapshotRecord,
 };
 
 pub const HOME_ENV: &str = "ARFERRY_HOME";
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub struct CursorUpdate<'a> {
@@ -700,6 +700,87 @@ impl Store {
         load_snapshots(&conn)
     }
 
+    /// Records a committed handoff and the artifact file that holds its markdown.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_delivery(
+        &self,
+        agent_id: &str,
+        target_runtime: &str,
+        target_session_id: &str,
+        hops: &[DeliveryHop],
+        events: usize,
+        artifact_id: &str,
+        markdown_file: &str,
+    ) -> Result<DeliveryRecord> {
+        let hops_json = serde_json::to_string(hops)?;
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "insert or ignore into handoff_deliveries
+                (artifact_id, agent_id, target_runtime, target_session_id,
+                 hops_json, events, markdown_file, created_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                artifact_id,
+                agent_id,
+                target_runtime,
+                target_session_id,
+                hops_json,
+                events as i64,
+                markdown_file,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        let record =
+            load_delivery(&tx, Some(agent_id), artifact_id)?.expect("delivery just written");
+        tx.commit()?;
+        Ok(record)
+    }
+
+    pub fn list_deliveries(&self, agent_id: Option<&str>) -> Result<Vec<DeliveryRecord>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(Vec::new());
+        };
+        let mut records = Vec::new();
+        match agent_id {
+            Some(aid) => {
+                let mut stmt = conn.prepare(
+                    "select d.artifact_id, d.agent_id, a.name, d.target_runtime, d.target_session_id,
+                            d.hops_json, d.events, d.markdown_file, d.created_at
+                     from handoff_deliveries d join agents a on a.id = d.agent_id
+                     where d.agent_id = ?1
+                     order by d.created_at desc",
+                )?;
+                for row in stmt.query_map([aid], row_to_delivery)? {
+                    records.push(row?);
+                }
+            }
+            None => {
+                let mut stmt = conn.prepare(
+                    "select d.artifact_id, d.agent_id, a.name, d.target_runtime, d.target_session_id,
+                            d.hops_json, d.events, d.markdown_file, d.created_at
+                     from handoff_deliveries d join agents a on a.id = d.agent_id
+                     order by d.created_at desc",
+                )?;
+                for row in stmt.query_map([], row_to_delivery)? {
+                    records.push(row?);
+                }
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn find_delivery(
+        &self,
+        agent_id: Option<&str>,
+        id_or_prefix: &str,
+    ) -> Result<Option<DeliveryRecord>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(None);
+        };
+        load_delivery(&conn, agent_id, id_or_prefix)
+    }
+
     pub fn load_cursors_for_target(
         &self,
         agent_id: &str,
@@ -897,6 +978,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 primary key (runtime, session_id)
             );
             pragma user_version = 4;",
+        )?;
+    }
+    if version < 5 {
+        tx.execute_batch(
+            "create table if not exists handoff_deliveries (
+                artifact_id text primary key,
+                agent_id text not null references agents(id) on delete cascade,
+                target_runtime text not null,
+                target_session_id text not null,
+                hops_json text not null,
+                events integer not null,
+                markdown_file text not null,
+                created_at text not null
+            );
+            pragma user_version = 5;",
         )?;
     }
     tx.commit()?;
@@ -1235,6 +1331,70 @@ fn load_cursors_for_agent(conn: &Connection, agent_id: Option<&str>) -> Result<V
         }
     }
     Ok(rows)
+}
+
+fn load_delivery(
+    conn: &Connection,
+    agent_id: Option<&str>,
+    id_or_prefix: &str,
+) -> Result<Option<DeliveryRecord>> {
+    let sql_exact =
+        "select d.artifact_id, d.agent_id, a.name, d.target_runtime, d.target_session_id,
+                            d.hops_json, d.events, d.markdown_file, d.created_at
+                     from handoff_deliveries d join agents a on a.id = d.agent_id
+                     where d.artifact_id = ?1";
+    let exact = conn
+        .query_row(sql_exact, [id_or_prefix], row_to_delivery)
+        .optional()?;
+    if let Some(record) = exact {
+        return Ok(Some(record));
+    }
+
+    let mut stmt = conn.prepare(
+        "select d.artifact_id, d.agent_id, a.name, d.target_runtime, d.target_session_id,
+                d.hops_json, d.events, d.markdown_file, d.created_at
+         from handoff_deliveries d join agents a on a.id = d.agent_id
+         where substr(d.artifact_id, 1, length(?1)) = ?1
+           and (?2 is null or d.agent_id = ?2)
+         order by d.created_at desc
+         limit 10",
+    )?;
+    let matches = stmt
+        .query_map(params![id_or_prefix, agent_id], row_to_delivery)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    match matches.len() {
+        0 => Ok(None),
+        1 => Ok(Some(matches.into_iter().next().expect("one match"))),
+        _ => {
+            let ids: Vec<&str> = matches.iter().map(|m| m.artifact_id.as_str()).collect();
+            bail!(
+                "ambiguous artifact prefix '{id_or_prefix}': {}",
+                ids.join(", ")
+            )
+        }
+    }
+}
+
+fn row_to_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeliveryRecord> {
+    let hops_json: String = row.get(5)?;
+    let hops: Vec<DeliveryHop> = serde_json::from_str(&hops_json)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let events: i64 = row.get(6)?;
+    let created_raw: String = row.get(8)?;
+    let created_at = DateTime::parse_from_rfc3339(&created_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    Ok(DeliveryRecord {
+        artifact_id: row.get(0)?,
+        agent_id: row.get(1)?,
+        agent_name: row.get(2)?,
+        target_runtime: row.get(3)?,
+        target_session_id: row.get(4)?,
+        hops,
+        events: events.max(0) as usize,
+        markdown_file: row.get(7)?,
+        created_at,
+    })
 }
 
 fn load_snapshots(conn: &Connection) -> Result<Vec<SnapshotRecord>> {
@@ -1787,6 +1947,50 @@ mod tests {
                 .map(|h| h.session_id.as_str())
                 .collect::<Vec<_>>(),
             ["ses_p", "agy_c"]
+        );
+    }
+
+    #[test]
+    fn deliveries_are_recorded_listed_and_prefix_resolved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let agent = store.create_agent("a", None, &[]).expect("agent");
+        let hops = vec![DeliveryHop {
+            source_runtime: Runtime::Agy,
+            source_session_id: "agy_1".to_owned(),
+            skipped_events: 2,
+            delivered_events: 3,
+            total_events: 5,
+            cursor_reset: false,
+        }];
+
+        let record = store
+            .record_delivery(
+                &agent.id,
+                "opencode",
+                "ses_t",
+                &hops,
+                3,
+                "hf_0123456789abcdef",
+                "hf_0123456789abcdef.md",
+            )
+            .expect("record");
+        assert_eq!(record.agent_name, "a");
+        assert_eq!(record.hops.len(), 1);
+
+        let listed = store.list_deliveries(Some(&agent.id)).expect("list");
+        assert_eq!(listed.len(), 1);
+
+        let found = store
+            .find_delivery(Some(&agent.id), "hf_0123")
+            .expect("find")
+            .expect("some");
+        assert_eq!(found.artifact_id, "hf_0123456789abcdef");
+        assert!(
+            store
+                .find_delivery(Some(&agent.id), "hf_ffff")
+                .expect("find")
+                .is_none()
         );
     }
 }

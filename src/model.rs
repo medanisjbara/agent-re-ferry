@@ -171,6 +171,31 @@ pub struct AgentSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One hop covered by a handoff delivery.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveryHop {
+    pub source_runtime: Runtime,
+    pub source_session_id: String,
+    pub skipped_events: usize,
+    pub delivered_events: usize,
+    pub total_events: usize,
+    pub cursor_reset: bool,
+}
+
+/// A committed handoff: the artifact a target agent was handed.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeliveryRecord {
+    pub artifact_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub target_runtime: String,
+    pub target_session_id: String,
+    pub hops: Vec<DeliveryHop>,
+    pub events: usize,
+    pub markdown_file: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Index entry for a stored, full-fidelity snapshot of a native session.
 #[derive(Debug, Clone, Serialize)]
 pub struct SnapshotRecord {
