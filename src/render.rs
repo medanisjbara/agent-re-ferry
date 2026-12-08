@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 
-use crate::model::{Runtime, Session};
+use crate::model::{AgentDetail, AgentSummary, Persona, PersonaDetail, Runtime, Session};
 use crate::transcript::{Digest, EventKind};
 
 const MAX_TITLE: usize = 64;
@@ -219,6 +219,232 @@ fn order_tree(sessions: &[Session]) -> (Vec<(u32, &Session)>, usize) {
     (ordered, root_count)
 }
 
+pub fn agent_ids(agents: &[AgentSummary]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    for agent in agents {
+        writeln!(out, "{}", agent.id)?;
+    }
+    Ok(())
+}
+
+pub fn agents_table(agents: &[AgentSummary]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    if agents.is_empty() {
+        writeln!(out, "no agents")?;
+        return Ok(());
+    }
+
+    let now = Utc::now();
+    struct AgentRow {
+        name: String,
+        status: &'static str,
+        persona: String,
+        hops: String,
+        latest: String,
+        age: String,
+        id: String,
+    }
+
+    let rows: Vec<AgentRow> = agents
+        .iter()
+        .map(|a| {
+            let latest = match (a.latest_runtime, a.latest_session.as_deref()) {
+                (Some(rt), Some(sid)) => format!("{}:{}", rt.as_str(), short_id(sid)),
+                _ => "-".to_owned(),
+            };
+            AgentRow {
+                name: truncate(&a.name, 28),
+                status: a.status.as_str(),
+                persona: a.persona.clone().unwrap_or_else(|| "-".to_owned()),
+                hops: a.hop_count.to_string(),
+                latest,
+                age: age(Some(a.updated_at), now),
+                id: short_id(&a.id),
+            }
+        })
+        .collect();
+
+    let name_w = rows
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    let status_w = rows
+        .iter()
+        .map(|r| r.status.len())
+        .max()
+        .unwrap_or(0)
+        .max(6);
+    let persona_w = rows
+        .iter()
+        .map(|r| r.persona.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(7);
+    let hops_w = rows.iter().map(|r| r.hops.len()).max().unwrap_or(0).max(4);
+    let latest_w = rows
+        .iter()
+        .map(|r| r.latest.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(6);
+    let age_w = rows.iter().map(|r| r.age.len()).max().unwrap_or(0).max(3);
+
+    writeln!(
+        out,
+        "{:name_w$}  {:status_w$}  {:persona_w$}  {:>hops_w$}  {:latest_w$}  {:age_w$}  ID",
+        "NAME", "STATUS", "PERSONA", "HOPS", "LATEST", "AGE"
+    )?;
+    for row in &rows {
+        writeln!(
+            out,
+            "{:name_w$}  {:status_w$}  {:persona_w$}  {:>hops_w$}  {:latest_w$}  {:age_w$}  {}",
+            row.name, row.status, row.persona, row.hops, row.latest, row.age, row.id
+        )?;
+    }
+    writeln!(out, "\n{} agents", agents.len())?;
+    Ok(())
+}
+
+pub fn agent_show(detail: &AgentDetail) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent:   {} ({})", detail.name, detail.id)?;
+    writeln!(out, "status:  {}", detail.status.as_str())?;
+    match &detail.persona {
+        Some(p) => writeln!(out, "persona: {} ({})", p.name, p.id)?,
+        None => writeln!(out, "persona: -")?,
+    }
+    if !detail.parent_ids.is_empty() {
+        writeln!(out, "parents: {}", detail.parent_ids.join(", "))?;
+    }
+    writeln!(
+        out,
+        "updated: {}",
+        detail.updated_at.format("%Y-%m-%d %H:%M:%S UTC")
+    )?;
+    writeln!(out, "\ntimeline ({} hop(s)):", detail.hops.len())?;
+    if detail.hops.is_empty() {
+        writeln!(out, "  (no sessions attached)")?;
+        return Ok(());
+    }
+    for hop in &detail.hops {
+        let ws = short_workspace(hop.workspace.as_deref());
+        writeln!(
+            out,
+            "  {}. {:8}  {}  [{}]",
+            hop.seq,
+            hop.runtime.as_str(),
+            hop.session_id,
+            ws
+        )?;
+    }
+    Ok(())
+}
+
+pub fn persona_ids(personas: &[Persona]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    for persona in personas {
+        writeln!(out, "{}", persona.id)?;
+    }
+    Ok(())
+}
+
+pub fn personas_table(personas: &[Persona]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    if personas.is_empty() {
+        writeln!(out, "no personas")?;
+        return Ok(());
+    }
+
+    let now = Utc::now();
+    struct PersonaRow {
+        name: String,
+        age: String,
+        id: String,
+        prompt: String,
+        notes: String,
+    }
+
+    let rows: Vec<PersonaRow> = personas
+        .iter()
+        .map(|p| PersonaRow {
+            name: truncate(&p.name, 28),
+            age: age(Some(p.updated_at), now),
+            id: short_id(&p.id),
+            prompt: p
+                .prompt_path
+                .as_ref()
+                .map(|path| truncate(&path.display().to_string(), 32))
+                .unwrap_or_else(|| "-".to_owned()),
+            notes: truncate(&p.notes, 48),
+        })
+        .collect();
+
+    let name_w = rows
+        .iter()
+        .map(|r| r.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(4);
+    let age_w = rows.iter().map(|r| r.age.len()).max().unwrap_or(0).max(3);
+    let id_w = rows.iter().map(|r| r.id.len()).max().unwrap_or(0).max(2);
+    let prompt_w = rows
+        .iter()
+        .map(|r| r.prompt.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(6);
+
+    writeln!(
+        out,
+        "{:name_w$}  {:age_w$}  {:id_w$}  {:prompt_w$}  NOTES",
+        "NAME", "AGE", "ID", "PROMPT"
+    )?;
+    for row in &rows {
+        writeln!(
+            out,
+            "{:name_w$}  {:age_w$}  {:id_w$}  {:prompt_w$}  {}",
+            row.name, row.age, row.id, row.prompt, row.notes
+        )?;
+    }
+    writeln!(out, "\n{} personas", personas.len())?;
+    Ok(())
+}
+
+pub fn persona_show(detail: &PersonaDetail) -> Result<()> {
+    let mut out = io::stdout().lock();
+    let p = &detail.persona;
+    writeln!(out, "persona: {} ({})", p.name, p.id)?;
+    if let Some(prompt) = &p.prompt_path {
+        writeln!(out, "prompt:  {}", prompt.display())?;
+    }
+    if !p.notes.trim().is_empty() {
+        writeln!(out, "notes:   {}", p.notes)?;
+    }
+    writeln!(
+        out,
+        "updated: {}",
+        p.updated_at.format("%Y-%m-%d %H:%M:%S UTC")
+    )?;
+    writeln!(out, "\nagents ({}):", detail.agents.len())?;
+    if detail.agents.is_empty() {
+        writeln!(out, "  (none)")?;
+    } else {
+        for a in &detail.agents {
+            writeln!(
+                out,
+                "  {} ({}, {}, {} hop(s))",
+                a.name,
+                a.id,
+                a.status.as_str(),
+                a.hop_count
+            )?;
+        }
+    }
+    Ok(())
+}
+
 struct Row {
     runtime: &'static str,
     age: String,
@@ -265,8 +491,10 @@ fn render_glyph(id: &str) -> String {
 }
 
 fn short_id(id: &str) -> String {
-    let take = if id.starts_with("ses_") {
+    let take = if id.starts_with("ses_") || id.starts_with("per_") {
         SHORT_ID + 4
+    } else if id.starts_with("ag_") {
+        SHORT_ID + 3
     } else {
         SHORT_ID
     };

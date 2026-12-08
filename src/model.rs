@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
+use clap::ValueEnum;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -17,6 +19,14 @@ impl Runtime {
         match self {
             Self::Agy => "agy",
             Self::OpenCode => "opencode",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "agy" => Ok(Self::Agy),
+            "opencode" => Ok(Self::OpenCode),
+            other => bail!("unknown runtime '{other}'"),
         }
     }
 }
@@ -61,4 +71,118 @@ impl Session {
 /// A runtime that can enumerate its native sessions.
 pub trait Source {
     fn list(&self) -> anyhow::Result<Vec<Session>>;
+}
+
+/// Resolves an exact or unique-prefix session ID from a `Source`.
+pub fn resolve_in_source(source: &dyn Source, id_or_prefix: &str) -> Result<Session> {
+    let sessions = source.list()?;
+    if let Some(exact) = sessions.iter().find(|s| s.id == id_or_prefix) {
+        return Ok(exact.clone());
+    }
+    let matches: Vec<Session> = sessions
+        .into_iter()
+        .filter(|s| s.id.starts_with(id_or_prefix))
+        .collect();
+    match matches.len() {
+        0 => bail!("no session matching '{id_or_prefix}'"),
+        1 => Ok(matches.into_iter().next().expect("one match")),
+        _ => {
+            let ids: Vec<&str> = matches.iter().take(5).map(|s| s.id.as_str()).collect();
+            bail!(
+                "ambiguous session prefix '{id_or_prefix}' matches: {}",
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentStatus {
+    Active,
+    Parked,
+    Archived,
+}
+
+impl AgentStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Parked => "parked",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "active" => Ok(Self::Active),
+            "parked" => Ok(Self::Parked),
+            "archived" => Ok(Self::Archived),
+            other => bail!("unknown agent status '{other}'"),
+        }
+    }
+}
+
+/// Reusable identity/instruction template (optional for an agent).
+#[derive(Debug, Clone, Serialize)]
+pub struct Persona {
+    pub id: String,
+    pub name: String,
+    pub notes: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_path: Option<PathBuf>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One session hop in an agent's ordered continuity timeline.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentHop {
+    pub seq: u32,
+    pub runtime: Runtime,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentSummary {
+    pub id: String,
+    pub name: String,
+    pub status: AgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persona: Option<String>,
+    pub hop_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_runtime: Option<Runtime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_session: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDetail {
+    pub id: String,
+    pub name: String,
+    pub status: AgentStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persona: Option<Persona>,
+    pub parent_ids: Vec<String>,
+    pub hops: Vec<AgentHop>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PersonaDetail {
+    pub persona: Persona,
+    pub agents: Vec<AgentSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LedgerDump {
+    pub schema_version: u32,
+    pub personas: Vec<Persona>,
+    pub agents: Vec<AgentDetail>,
 }

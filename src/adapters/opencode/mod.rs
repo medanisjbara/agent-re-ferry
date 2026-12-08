@@ -30,17 +30,7 @@ impl Store {
     /// Root from `ARFERRY_OPENCODE_HOME`, then `$XDG_DATA_HOME/opencode`, then
     /// `$HOME/.local/share/opencode`.
     pub fn from_env() -> Result<Self> {
-        let root = if let Some(value) = std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
-            PathBuf::from(value)
-        } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            PathBuf::from(xdg).join("opencode")
-        } else {
-            super::home_dir(HOME_ENV)?
-                .join(".local")
-                .join("share")
-                .join("opencode")
-        };
-        Ok(Self::at(root))
+        Ok(Self::at(crate::paths::xdg_data_dir(HOME_ENV, "opencode")?))
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Self {

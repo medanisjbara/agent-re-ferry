@@ -29,9 +29,9 @@ pub struct Store {
 impl Store {
     /// Root from `ARFERRY_AGY_HOME`, falling back to `$HOME/.gemini/antigravity-cli`.
     pub fn from_env() -> Result<Self> {
-        let root = match std::env::var_os(HOME_ENV) {
+        let root = match std::env::var_os(HOME_ENV).filter(|v| !v.is_empty()) {
             Some(value) => PathBuf::from(value),
-            None => super::home_dir(HOME_ENV)?
+            None => crate::paths::home_dir(HOME_ENV)?
                 .join(".gemini")
                 .join("antigravity-cli"),
         };
@@ -111,8 +111,10 @@ impl Source for Store {
             .with_context(|| format!("reading {}", db.display()))?;
 
         let last_ids = self.last_conversation_ids();
+        let mut seen = HashSet::new();
         Ok(rows
             .into_iter()
+            .filter(|row| seen.insert(row.id.clone()))
             .map(|row| row.into_session(&last_ids))
             .collect())
     }

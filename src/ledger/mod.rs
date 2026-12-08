@@ -1,0 +1,1041 @@
+//! Global SQLite ledger for personas, agents, and ordered session timelines.
+//!
+//! Lives at `$XDG_DATA_HOME/arferry/ledger.db` (or `$HOME/.local/share/arferry/ledger.db`),
+//! overridable via `ARFERRY_HOME`. Read-only commands avoid creating the DB until the
+//! first mutating command runs.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+use crate::model::{
+    AgentDetail, AgentHop, AgentStatus, AgentSummary, LedgerDump, Persona, PersonaDetail, Runtime,
+};
+
+pub const HOME_ENV: &str = "ARFERRY_HOME";
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self::at(crate::paths::xdg_data_dir(HOME_ENV, "arferry")?))
+    }
+
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.root.join("ledger.db")
+    }
+
+    fn open_rw(&self) -> Result<Connection> {
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("creating {}", self.root.display()))?;
+        let path = self.db_path();
+        let mut conn =
+            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        configure_conn(&conn)?;
+        migrate(&mut conn)?;
+        Ok(conn)
+    }
+
+    fn open_existing(&self) -> Result<Option<Connection>> {
+        let path = self.db_path();
+        if !path.exists() {
+            return Ok(None);
+        }
+        let mut conn =
+            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        configure_conn(&conn)?;
+        let version: u32 = conn.query_row("pragma user_version", [], |row| row.get(0))?;
+        if version == 0 {
+            migrate(&mut conn)?;
+        } else if version > SCHEMA_VERSION {
+            bail!(
+                "ledger {} has schema version {version}, newer than supported version {SCHEMA_VERSION}",
+                path.display()
+            );
+        }
+        Ok(Some(conn))
+    }
+
+    pub fn create_persona(
+        &self,
+        name: &str,
+        notes: &str,
+        prompt_path: Option<&Path>,
+    ) -> Result<Persona> {
+        let name = validate_name(name, "persona")?;
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx
+            .query_row("select 1 from personas where name = ?1", [name], |_| {
+                Ok(true)
+            })
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            bail!("persona '{name}' already exists");
+        }
+
+        let id = new_id("per");
+        let now = Utc::now().to_rfc3339();
+        let prompt_str = prompt_path.map(|p| p.to_string_lossy().into_owned());
+        tx.execute(
+            "insert into personas (id, name, notes, prompt_path, created_at, updated_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, notes, prompt_str, now, now],
+        )?;
+        let persona = load_persona_by_id(&tx, &id)?;
+        tx.commit()?;
+        Ok(persona)
+    }
+
+    pub fn list_personas(&self) -> Result<Vec<Persona>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "select id, name, notes, prompt_path, created_at, updated_at
+             from personas
+             order by updated_at desc, name asc",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_persona)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn show_persona(&self, id_or_name: &str) -> Result<PersonaDetail> {
+        let Some(conn) = self.open_existing()? else {
+            bail!("no persona matching '{id_or_name}'");
+        };
+        let persona = resolve_persona(&conn, id_or_name)?;
+        let agents = load_agent_summaries(&conn, Some(&persona.id), None)?;
+        Ok(PersonaDetail { persona, agents })
+    }
+
+    pub fn update_persona(
+        &self,
+        id_or_name: &str,
+        notes: Option<&str>,
+        prompt_path: Option<&Path>,
+        clear_prompt: bool,
+    ) -> Result<Persona> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = resolve_persona(&tx, id_or_name)?;
+
+        let next_notes = notes.unwrap_or(&current.notes);
+        let next_prompt: Option<String> = if clear_prompt {
+            None
+        } else if let Some(path) = prompt_path {
+            Some(path.to_string_lossy().into_owned())
+        } else {
+            current
+                .prompt_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "update personas set notes = ?1, prompt_path = ?2, updated_at = ?3 where id = ?4",
+            params![next_notes, next_prompt, now, current.id],
+        )?;
+        let updated = load_persona_by_id(&tx, &current.id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn rename_persona(&self, id_or_name: &str, new_name: &str) -> Result<Persona> {
+        let new_name = validate_name(new_name, "persona")?;
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = resolve_persona(&tx, id_or_name)?;
+
+        let clash: bool = tx
+            .query_row(
+                "select 1 from personas where name = ?1 and id != ?2",
+                params![new_name, current.id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if clash {
+            bail!("persona '{new_name}' already exists");
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "update personas set name = ?1, updated_at = ?2 where id = ?3",
+            params![new_name, now, current.id],
+        )?;
+        let updated = load_persona_by_id(&tx, &current.id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn create_agent(
+        &self,
+        name: &str,
+        persona: Option<&str>,
+        initial_hops: &[(Runtime, String, Option<PathBuf>)],
+    ) -> Result<AgentDetail> {
+        let name = validate_name(name, "agent")?;
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let exists: bool = tx
+            .query_row("select 1 from agents where name = ?1", [name], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            bail!("agent '{name}' already exists");
+        }
+
+        let persona_id = match persona {
+            Some(p) => Some(resolve_persona(&tx, p)?.id),
+            None => None,
+        };
+
+        let id = new_id("ag");
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "insert into agents (id, name, persona_id, status, created_at, updated_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, name, persona_id, AgentStatus::Active.as_str(), now, now],
+        )?;
+
+        let mut seen = HashSet::new();
+        let mut seq = 1u32;
+        for (runtime, session_id, workspace) in initial_hops {
+            if !seen.insert((*runtime, session_id.as_str())) {
+                continue;
+            }
+            let ws_str = workspace.as_ref().map(|p| p.to_string_lossy().into_owned());
+            tx.execute(
+                "insert into agent_sessions (agent_id, seq, runtime, session_id, workspace, added_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, seq, runtime.as_str(), session_id, ws_str, now],
+            )?;
+            seq += 1;
+        }
+
+        let detail = load_agent_detail(&tx, &id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    pub fn list_agents(&self, status: Option<AgentStatus>) -> Result<Vec<AgentSummary>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(Vec::new());
+        };
+        load_agent_summaries(&conn, None, status)
+    }
+
+    pub fn show_agent(&self, id_or_name: &str) -> Result<AgentDetail> {
+        let Some(conn) = self.open_existing()? else {
+            bail!("no agent matching '{id_or_name}'");
+        };
+        let agent_id = resolve_agent_id(&conn, id_or_name)?;
+        load_agent_detail(&conn, &agent_id)
+    }
+
+    /// Attaches a session to an agent's timeline. Idempotent when already attached
+    /// (unless `at` explicitly requests moving it to a different 1-based position).
+    pub fn attach_session(
+        &self,
+        agent: &str,
+        runtime: Runtime,
+        session_id: &str,
+        workspace: Option<&Path>,
+        at: Option<usize>,
+    ) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+        let mut hops = load_hops(&tx, &agent_id)?;
+
+        let existing_idx = hops
+            .iter()
+            .position(|h| h.runtime == runtime && h.session_id == session_id);
+
+        let now = Utc::now();
+        if let Some(idx) = existing_idx {
+            let Some(pos) = at else {
+                let detail = load_agent_detail(&tx, &agent_id)?;
+                tx.commit()?;
+                return Ok(detail);
+            };
+            let target = clamp_insert_pos(pos, hops.len())?;
+            let hop = hops.remove(idx);
+            let insert_at = target.min(hops.len());
+            hops.insert(insert_at, hop);
+        } else {
+            let new_hop = AgentHop {
+                seq: 0,
+                runtime,
+                session_id: session_id.to_owned(),
+                workspace: workspace.map(Path::to_path_buf),
+                added_at: now,
+            };
+            match at {
+                Some(pos) => {
+                    let target = clamp_insert_pos(pos, hops.len() + 1)?;
+                    hops.insert(target, new_hop);
+                }
+                None => hops.push(new_hop),
+            }
+        }
+
+        rewrite_hops(&tx, &agent_id, &hops, now)?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    /// Detaches a session (matched by exact id or unique prefix among the agent's hops).
+    pub fn detach_session(
+        &self,
+        agent: &str,
+        runtime_filter: Option<Runtime>,
+        session_ref: &str,
+    ) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+        let mut hops = load_hops(&tx, &agent_id)?;
+        let idx = resolve_hop_index(&hops, runtime_filter, session_ref)?;
+        hops.remove(idx);
+        rewrite_hops(&tx, &agent_id, &hops, Utc::now())?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    /// Rearranges an agent's existing session hops into the given exact order.
+    pub fn reorder_sessions(&self, agent: &str, session_refs: &[String]) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+        let hops = load_hops(&tx, &agent_id)?;
+
+        if session_refs.len() != hops.len() {
+            bail!(
+                "reorder requires all {} attached session(s) for agent '{agent}' (got {})",
+                hops.len(),
+                session_refs.len()
+            );
+        }
+
+        let mut used = vec![false; hops.len()];
+        let mut reordered = Vec::with_capacity(hops.len());
+        for sref in session_refs {
+            let idx = resolve_hop_index(&hops, None, sref)?;
+            if used[idx] {
+                bail!("duplicate session '{sref}' in reorder list");
+            }
+            used[idx] = true;
+            reordered.push(hops[idx].clone());
+        }
+
+        rewrite_hops(&tx, &agent_id, &reordered, Utc::now())?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    pub fn set_agent_persona(&self, agent: &str, persona: Option<&str>) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+        let persona_id = match persona {
+            Some(p) => Some(resolve_persona(&tx, p)?.id),
+            None => None,
+        };
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "update agents set persona_id = ?1, updated_at = ?2 where id = ?3",
+            params![persona_id, now, agent_id],
+        )?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    pub fn rename_agent(&self, agent: &str, new_name: &str) -> Result<AgentDetail> {
+        let new_name = validate_name(new_name, "agent")?;
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+
+        let clash: bool = tx
+            .query_row(
+                "select 1 from agents where name = ?1 and id != ?2",
+                params![new_name, agent_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if clash {
+            bail!("agent '{new_name}' already exists");
+        }
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "update agents set name = ?1, updated_at = ?2 where id = ?3",
+            params![new_name, now, agent_id],
+        )?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    pub fn set_agent_status(&self, agent: &str, status: AgentStatus) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "update agents set status = ?1, updated_at = ?2 where id = ?3",
+            params![status.as_str(), now, agent_id],
+        )?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    pub fn dump(&self) -> Result<LedgerDump> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(LedgerDump {
+                schema_version: 0,
+                personas: Vec::new(),
+                agents: Vec::new(),
+            });
+        };
+        let schema_version: u32 = conn.query_row("pragma user_version", [], |row| row.get(0))?;
+        let personas = self.list_personas()?;
+        let mut stmt = conn.prepare("select id from agents order by updated_at desc, name asc")?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut agents = Vec::with_capacity(ids.len());
+        for id in ids {
+            agents.push(load_agent_detail(&conn, &id)?);
+        }
+        Ok(LedgerDump {
+            schema_version,
+            personas,
+            agents,
+        })
+    }
+}
+
+fn configure_conn(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "pragma journal_mode = WAL;
+         pragma foreign_keys = ON;
+         pragma busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: u32 = tx.query_row("pragma user_version", [], |row| row.get(0))?;
+    if version == 0 {
+        tx.execute_batch(
+            "create table if not exists personas (
+                id text primary key,
+                name text not null unique,
+                notes text not null default '',
+                prompt_path text,
+                created_at text not null,
+                updated_at text not null
+            );
+            create table if not exists agents (
+                id text primary key,
+                name text not null unique,
+                persona_id text references personas(id) on delete set null,
+                status text not null default 'active',
+                created_at text not null,
+                updated_at text not null
+            );
+            create table if not exists agent_parents (
+                agent_id text not null references agents(id) on delete cascade,
+                parent_agent_id text not null references agents(id) on delete cascade,
+                primary key (agent_id, parent_agent_id),
+                check (agent_id != parent_agent_id)
+            );
+            create table if not exists agent_sessions (
+                agent_id text not null references agents(id) on delete cascade,
+                seq integer not null,
+                runtime text not null,
+                session_id text not null,
+                workspace text,
+                added_at text not null,
+                primary key (agent_id, seq),
+                unique (agent_id, runtime, session_id)
+            );
+            pragma user_version = 1;",
+        )?;
+    } else if version > SCHEMA_VERSION {
+        bail!("unsupported ledger schema version {version} (expected <= {SCHEMA_VERSION})");
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn validate_name<'a>(raw: &'a str, kind: &str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{kind} name cannot be empty");
+    }
+    Ok(trimmed)
+}
+
+fn clamp_insert_pos(pos_1_based: usize, max_1_based: usize) -> Result<usize> {
+    if pos_1_based == 0 {
+        bail!("--at position is 1-based (must be >= 1)");
+    }
+    Ok((pos_1_based - 1).min(max_1_based))
+}
+
+fn rewrite_hops(
+    tx: &Transaction<'_>,
+    agent_id: &str,
+    hops: &[AgentHop],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    tx.execute("delete from agent_sessions where agent_id = ?1", [agent_id])?;
+    for (idx, hop) in hops.iter().enumerate() {
+        let ws = hop
+            .workspace
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        tx.execute(
+            "insert into agent_sessions (agent_id, seq, runtime, session_id, workspace, added_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                agent_id,
+                (idx + 1) as u32,
+                hop.runtime.as_str(),
+                hop.session_id,
+                ws,
+                hop.added_at.to_rfc3339(),
+            ],
+        )?;
+    }
+    tx.execute(
+        "update agents set updated_at = ?1 where id = ?2",
+        params![now.to_rfc3339(), agent_id],
+    )?;
+    Ok(())
+}
+
+fn resolve_hop_index(
+    hops: &[AgentHop],
+    runtime_filter: Option<Runtime>,
+    session_ref: &str,
+) -> Result<usize> {
+    let candidates: Vec<usize> = hops
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| runtime_filter.is_none_or(|rt| h.runtime == rt))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if let Some(&exact) = candidates
+        .iter()
+        .find(|&&idx| hops[idx].session_id == session_ref)
+    {
+        return Ok(exact);
+    }
+
+    let prefix: Vec<usize> = candidates
+        .into_iter()
+        .filter(|&idx| hops[idx].session_id.starts_with(session_ref))
+        .collect();
+
+    match prefix.len() {
+        0 => bail!("session '{session_ref}' is not attached to this agent"),
+        1 => Ok(prefix[0]),
+        _ => {
+            let ids: Vec<&str> = prefix
+                .iter()
+                .map(|&idx| hops[idx].session_id.as_str())
+                .collect();
+            bail!(
+                "ambiguous session prefix '{session_ref}' among attached hops: {}",
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+fn resolve_persona(conn: &Connection, id_or_name: &str) -> Result<Persona> {
+    if let Some(exact) = conn
+        .query_row(
+            "select id, name, notes, prompt_path, created_at, updated_at
+             from personas
+             where id = ?1 or name = ?1",
+            [id_or_name],
+            row_to_persona,
+        )
+        .optional()?
+    {
+        return Ok(exact);
+    }
+
+    let mut stmt = conn.prepare(
+        "select id, name, notes, prompt_path, created_at, updated_at
+         from personas
+         where substr(id, 1, length(?1)) = ?1
+         order by name asc
+         limit 10",
+    )?;
+    let mut matches = stmt
+        .query_map([id_or_name], row_to_persona)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    match matches.len() {
+        0 => bail!("no persona matching '{id_or_name}'"),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let names: Vec<&str> = matches.iter().map(|p| p.name.as_str()).collect();
+            bail!(
+                "ambiguous persona id prefix '{id_or_name}' matches: {}",
+                names.join(", ")
+            );
+        }
+    }
+}
+
+fn resolve_agent_id(conn: &Connection, id_or_name: &str) -> Result<String> {
+    if let Some(id) = conn
+        .query_row(
+            "select id from agents where id = ?1 or name = ?1",
+            [id_or_name],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+
+    let mut stmt = conn.prepare(
+        "select id, name from agents
+         where substr(id, 1, length(?1)) = ?1
+         order by name asc
+         limit 10",
+    )?;
+    let mut matches = stmt
+        .query_map([id_or_name], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    match matches.len() {
+        0 => bail!("no agent matching '{id_or_name}'"),
+        1 => Ok(matches.remove(0).0),
+        _ => {
+            let names: Vec<&str> = matches.iter().map(|(_, n)| n.as_str()).collect();
+            bail!(
+                "ambiguous agent id prefix '{id_or_name}' matches: {}",
+                names.join(", ")
+            );
+        }
+    }
+}
+
+fn load_persona_by_id(conn: &Connection, id: &str) -> Result<Persona> {
+    conn.query_row(
+        "select id, name, notes, prompt_path, created_at, updated_at
+         from personas where id = ?1",
+        [id],
+        row_to_persona,
+    )
+    .map_err(Into::into)
+}
+
+fn load_hops(conn: &Connection, agent_id: &str) -> Result<Vec<AgentHop>> {
+    let mut stmt = conn.prepare(
+        "select seq, runtime, session_id, workspace, added_at
+         from agent_sessions
+         where agent_id = ?1
+         order by seq asc",
+    )?;
+    let rows = stmt
+        .query_map([agent_id], |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    rows.into_iter()
+        .map(|(seq, rt, session_id, ws, added)| {
+            Ok(AgentHop {
+                seq,
+                runtime: Runtime::parse(&rt)?,
+                session_id,
+                workspace: ws.map(PathBuf::from),
+                added_at: parse_rfc3339(&added)?,
+            })
+        })
+        .collect()
+}
+
+fn load_agent_detail(conn: &Connection, agent_id: &str) -> Result<AgentDetail> {
+    let (id, name, persona_id, status_raw, created_raw, updated_raw) = conn.query_row(
+        "select id, name, persona_id, status, created_at, updated_at
+         from agents where id = ?1",
+        [agent_id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        },
+    )?;
+
+    let persona = match persona_id {
+        Some(pid) => Some(load_persona_by_id(conn, &pid)?),
+        None => None,
+    };
+
+    let mut parent_stmt = conn.prepare(
+        "select parent_agent_id from agent_parents
+         where agent_id = ?1
+         order by parent_agent_id asc",
+    )?;
+    let parent_ids = parent_stmt
+        .query_map([&id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let hops = load_hops(conn, &id)?;
+
+    Ok(AgentDetail {
+        id,
+        name,
+        status: AgentStatus::parse(&status_raw)?,
+        persona,
+        parent_ids,
+        hops,
+        created_at: parse_rfc3339(&created_raw)?,
+        updated_at: parse_rfc3339(&updated_raw)?,
+    })
+}
+
+fn load_agent_summaries(
+    conn: &Connection,
+    persona_id: Option<&str>,
+    status: Option<AgentStatus>,
+) -> Result<Vec<AgentSummary>> {
+    let mut hop_stmt = conn.prepare(
+        "select agent_id, runtime, session_id from agent_sessions order by agent_id asc, seq asc",
+    )?;
+    let mut hops_by_agent: HashMap<String, Vec<(Runtime, String)>> = HashMap::new();
+    let hop_rows = hop_stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in hop_rows {
+        let (aid, rt, sid) = row?;
+        hops_by_agent
+            .entry(aid)
+            .or_default()
+            .push((Runtime::parse(&rt)?, sid));
+    }
+
+    let mut stmt = conn.prepare(
+        "select a.id, a.name, a.status, p.name, a.updated_at, a.persona_id
+         from agents a
+         left join personas p on p.id = a.persona_id
+         order by a.updated_at desc, a.name asc",
+    )?;
+    let raw_rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::new();
+    for (id, name, status_raw, persona_name, updated_raw, pid) in raw_rows {
+        if let Some(filter_pid) = persona_id
+            && pid.as_deref() != Some(filter_pid)
+        {
+            continue;
+        }
+        let parsed_status = AgentStatus::parse(&status_raw)?;
+        if let Some(filter_status) = status
+            && parsed_status != filter_status
+        {
+            continue;
+        }
+        let hops = hops_by_agent.get(&id);
+        let hop_count = hops.map_or(0, Vec::len);
+        let latest = hops.and_then(|v| v.last());
+        out.push(AgentSummary {
+            id,
+            name,
+            status: parsed_status,
+            persona: persona_name,
+            hop_count,
+            latest_runtime: latest.map(|(rt, _)| *rt),
+            latest_session: latest.map(|(_, sid)| sid.clone()),
+            updated_at: parse_rfc3339(&updated_raw)?,
+        });
+    }
+    Ok(out)
+}
+
+fn row_to_persona(row: &rusqlite::Row<'_>) -> rusqlite::Result<Persona> {
+    let created_raw: String = row.get(4)?;
+    let updated_raw: String = row.get(5)?;
+    let created_at = DateTime::parse_from_rfc3339(&created_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+
+    Ok(Persona {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        notes: row.get(2)?,
+        prompt_path: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
+        created_at,
+        updated_at,
+    })
+}
+
+fn parse_rfc3339(raw: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(raw)
+        .with_context(|| format!("invalid timestamp '{raw}'"))?
+        .with_timezone(&Utc))
+}
+
+fn new_id(prefix: &str) -> String {
+    let mut buf = [0u8; 8];
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom")
+        && urandom.read_exact(&mut buf).is_ok()
+    {
+        return format!("{prefix}_{}", hex_encode(&buf));
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}_{:016x}", nanos as u64)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_store_reads_cleanly_without_creating_db() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+
+        assert!(store.list_agents(None).expect("agents").is_empty());
+        assert!(store.list_personas().expect("personas").is_empty());
+        assert_eq!(store.dump().expect("dump").schema_version, 0);
+        assert!(!store.db_path().exists());
+    }
+
+    #[test]
+    fn persona_crud_and_rename_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+
+        let created = store
+            .create_persona("kobo", "Kobo maintainer", Some(Path::new("/tmp/kobo.md")))
+            .expect("create");
+        assert!(created.id.starts_with("per_"));
+        assert_eq!(created.name, "kobo");
+
+        let updated = store
+            .update_persona(&created.id[..10], Some("Updated notes"), None, true)
+            .expect("update");
+        assert_eq!(updated.notes, "Updated notes");
+        assert!(updated.prompt_path.is_none());
+
+        let renamed = store.rename_persona("kobo", "kobo-core").expect("rename");
+        assert_eq!(renamed.name, "kobo-core");
+        assert_eq!(renamed.id, created.id);
+        assert_eq!(store.list_personas().expect("list").len(), 1);
+    }
+
+    #[test]
+    fn agent_timeline_attach_detach_and_reorder_are_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+
+        let detail = store
+            .create_agent(
+                "kobo-run",
+                None,
+                &[(
+                    Runtime::OpenCode,
+                    "ses_a111".to_owned(),
+                    Some(PathBuf::from("/repo/kobo")),
+                )],
+            )
+            .expect("create agent");
+        assert!(detail.persona.is_none());
+        assert_eq!(detail.hops.len(), 1);
+
+        // Idempotent attach does not duplicate.
+        let same = store
+            .attach_session("kobo-run", Runtime::OpenCode, "ses_a111", None, None)
+            .expect("idempotent");
+        assert_eq!(same.hops.len(), 1);
+
+        // Append agy hop, then insert another opencode hop at position 2.
+        store
+            .attach_session(
+                "kobo-run",
+                Runtime::Agy,
+                "bbbb2222-0000",
+                Some(Path::new("/repo/kobo")),
+                None,
+            )
+            .expect("attach agy");
+        let after_insert = store
+            .attach_session("kobo-run", Runtime::OpenCode, "ses_c333", None, Some(2))
+            .expect("insert at 2");
+        assert_eq!(
+            after_insert
+                .hops
+                .iter()
+                .map(|h| (h.seq, h.session_id.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "ses_a111"), (2, "ses_c333"), (3, "bbbb2222-0000")]
+        );
+
+        // Reorder using prefixes.
+        let reordered = store
+            .reorder_sessions(
+                "kobo-run",
+                &[
+                    "bbbb2222".to_owned(),
+                    "ses_a111".to_owned(),
+                    "ses_c333".to_owned(),
+                ],
+            )
+            .expect("reorder");
+        assert_eq!(
+            reordered
+                .hops
+                .iter()
+                .map(|h| (h.seq, h.session_id.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "bbbb2222-0000"), (2, "ses_a111"), (3, "ses_c333")]
+        );
+
+        // Incomplete reorder fails atomically without mutating seq.
+        assert!(
+            store
+                .reorder_sessions("kobo-run", &["bbbb2222".to_owned()])
+                .is_err()
+        );
+
+        // Detach middle hop re-packs seq to 1..=2.
+        let detached = store
+            .detach_session("kobo-run", None, "ses_a111")
+            .expect("detach");
+        assert_eq!(
+            detached
+                .hops
+                .iter()
+                .map(|h| (h.seq, h.session_id.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, "bbbb2222-0000"), (2, "ses_c333")]
+        );
+    }
+
+    #[test]
+    fn agent_can_attach_and_clear_persona_and_change_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+
+        store
+            .create_persona("backend", "API work", None)
+            .expect("persona");
+        store.create_agent("worker", None, &[]).expect("agent");
+
+        let attached = store
+            .set_agent_persona("worker", Some("backend"))
+            .expect("set persona");
+        assert_eq!(
+            attached.persona.as_ref().map(|p| p.name.as_str()),
+            Some("backend")
+        );
+
+        let persona_detail = store.show_persona("backend").expect("show persona");
+        assert_eq!(persona_detail.agents.len(), 1);
+        assert_eq!(persona_detail.agents[0].name, "worker");
+
+        let parked = store
+            .set_agent_status("worker", AgentStatus::Parked)
+            .expect("park");
+        assert_eq!(parked.status, AgentStatus::Parked);
+
+        assert_eq!(
+            store.list_agents(Some(AgentStatus::Active)).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.list_agents(Some(AgentStatus::Parked)).unwrap().len(),
+            1
+        );
+
+        let cleared = store.set_agent_persona("worker", None).expect("clear");
+        assert!(cleared.persona.is_none());
+
+        let dump = store.dump().expect("dump");
+        assert_eq!(dump.schema_version, 1);
+        assert_eq!(dump.personas.len(), 1);
+        assert_eq!(dump.agents.len(), 1);
+    }
+}
