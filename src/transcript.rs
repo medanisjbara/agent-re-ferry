@@ -1,5 +1,6 @@
 //! Runtime-agnostic normalized transcript events and deterministic reduction stats.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -126,6 +127,68 @@ impl ToolEvent {
             || self.status.contains("error")
             || self.status.contains("fail")
             || self.status.contains("cancel")
+    }
+}
+
+/// Counts-only view of a digest, for `session transcript --stat`.
+#[derive(Debug, Serialize)]
+pub struct DigestSummary {
+    pub session_id: String,
+    pub runtime: Runtime,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub events: usize,
+    pub user: usize,
+    pub assistant: usize,
+    pub tool_calls: usize,
+    pub failed_tools: usize,
+    pub errors: usize,
+    pub compactions: usize,
+    pub other: usize,
+    pub files: usize,
+    pub reduced_bytes: usize,
+}
+
+impl Digest {
+    /// Counts what is in the (possibly filtered) event list, without any payload text.
+    pub fn summary(&self) -> DigestSummary {
+        let mut summary = DigestSummary {
+            session_id: self.session_id.clone(),
+            runtime: self.runtime,
+            title: self.title.clone(),
+            events: self.events.len(),
+            user: 0,
+            assistant: 0,
+            tool_calls: 0,
+            failed_tools: 0,
+            errors: 0,
+            compactions: 0,
+            other: 0,
+            files: 0,
+            reduced_bytes: 0,
+        };
+        let mut files = BTreeSet::new();
+        for event in &self.events {
+            summary.reduced_bytes += serde_json::to_vec(event).map(|v| v.len()).unwrap_or(0);
+            match event.kind {
+                EventKind::User => summary.user += 1,
+                EventKind::Assistant => summary.assistant += 1,
+                EventKind::ToolCall => {
+                    summary.tool_calls += 1;
+                    if let Some(tool) = &event.tool {
+                        if tool.failed() {
+                            summary.failed_tools += 1;
+                        }
+                        files.extend(tool.paths.iter().cloned());
+                    }
+                }
+                EventKind::Error => summary.errors += 1,
+                EventKind::Compaction => summary.compactions += 1,
+                _ => summary.other += 1,
+            }
+        }
+        summary.files = files.len();
+        summary
     }
 }
 
@@ -411,6 +474,44 @@ mod tests {
             stats: ReductionStats::default(),
             events,
         }
+    }
+
+    #[test]
+    fn summary_counts_kinds_failures_and_files() {
+        let tool = |id: &str, status: &str, paths: &[&str]| Event {
+            id: id.to_owned(),
+            ts: None,
+            kind: EventKind::ToolCall,
+            text: None,
+            tool: Some(ToolEvent {
+                name: "edit".to_owned(),
+                status: status.to_owned(),
+                command: None,
+                paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                input: None,
+                output: None,
+                error: (status == "error").then(|| "boom".to_owned()),
+            }),
+        };
+        let digest = make_digest(vec![
+            text_event("e1", EventKind::User, "hi"),
+            text_event("e2", EventKind::Assistant, "hello"),
+            tool("t1", "completed", &["/a.rs", "/b.rs"]),
+            tool("t2", "error", &["/a.rs"]),
+            text_event("e3", EventKind::Compaction, "summary"),
+            text_event("e4", EventKind::Error, "failed"),
+        ]);
+
+        let summary = digest.summary();
+        assert_eq!(summary.events, 6);
+        assert_eq!(summary.user, 1);
+        assert_eq!(summary.assistant, 1);
+        assert_eq!(summary.tool_calls, 2);
+        assert_eq!(summary.failed_tools, 1);
+        assert_eq!(summary.compactions, 1);
+        assert_eq!(summary.errors, 1);
+        assert_eq!(summary.files, 2);
+        assert!(summary.reduced_bytes > 0);
     }
 
     #[test]

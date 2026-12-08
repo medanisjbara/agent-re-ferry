@@ -356,6 +356,15 @@ enum SessionCommand {
         /// Maximum characters kept per tool output block.
         #[arg(long, default_value_t = 400)]
         max_tool_output: usize,
+        /// Print counts instead of the transcript.
+        #[arg(long)]
+        stat: bool,
+        /// Only tool events.
+        #[arg(long)]
+        tools: bool,
+        /// Only errors and failed tool calls.
+        #[arg(long)]
+        errors: bool,
         /// Emit JSON on stdout instead of text.
         #[arg(long)]
         json: bool,
@@ -1040,6 +1049,9 @@ fn run_session(command: SessionCommand) -> Result<()> {
             id,
             runtime,
             max_tool_output,
+            stat,
+            tools,
+            errors,
             json,
         } => {
             let target = infer_runtime(runtime, &id);
@@ -1047,12 +1059,29 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 max_tool_output_chars: max_tool_output,
                 ..Default::default()
             };
-            let digest = digest_native_session(target.into(), &id, options)?;
+            let mut digest = digest_native_session(target.into(), &id, options)?;
 
-            if json {
+            let filtered = tools || errors;
+            if filtered {
+                digest.events.retain(|event| {
+                    (tools && event.kind == transcript::EventKind::ToolCall)
+                        || (errors
+                            && (event.kind == transcript::EventKind::Error
+                                || event.tool.as_ref().is_some_and(|tool| tool.failed())))
+                });
+            }
+
+            if stat {
+                let summary = digest.summary();
+                if json {
+                    render::json(&summary)
+                } else {
+                    render::digest_stat_text(&summary)
+                }
+            } else if json {
                 render::json(&digest)
             } else {
-                render::digest_text(&digest)
+                render::digest_text(&digest, filtered)
             }
         }
         SessionCommand::Exec {
@@ -1653,6 +1682,9 @@ mod tests {
                     id,
                     runtime: None,
                     max_tool_output: 250,
+                    stat: false,
+                    tools: false,
+                    errors: false,
                     json: true,
                 }
             } if id == "ses_daed8e46"
