@@ -322,6 +322,20 @@ enum SessionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Launch a session's runtime in this terminal.
+    Exec {
+        /// Session id or unique prefix.
+        id: String,
+        /// Runtime owning the session (inferred from id format when omitted).
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
+        /// Move the owning agent's HEAD to this session first.
+        #[arg(long)]
+        switch: bool,
+        /// Arguments passed through to the runtime (after --).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -933,6 +947,93 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 render::digest_text(&digest)
             }
         }
+        SessionCommand::Exec {
+            id,
+            runtime,
+            switch,
+            args,
+        } => {
+            let native = resolve_native_session(runtime, &id)?;
+            if switch {
+                switch_owners_to(&native)?;
+            }
+            exec_session(&native, &args)
+        }
+    }
+}
+
+/// Points every agent that owns `session` at it (HEAD).
+fn switch_owners_to(session: &Session) -> Result<()> {
+    let store = ledger::Store::from_env()?;
+    let owners = store.session_owners()?;
+    let names = owners
+        .get(&(session.runtime, session.id.clone()))
+        .cloned()
+        .unwrap_or_default();
+    if names.is_empty() {
+        eprintln!(
+            "{}:{} is not attached to any agent; nothing to switch",
+            session.runtime.as_str(),
+            session.id
+        );
+        return Ok(());
+    }
+    for name in names {
+        store.set_current_target(&name, Some((session.runtime, &session.id)))?;
+        eprintln!(
+            "switched {name} target to {}:{}",
+            session.runtime.as_str(),
+            session.id
+        );
+    }
+    Ok(())
+}
+
+/// The runtime command that resumes `session`, with pass-through arguments.
+fn runtime_command(session: &Session, args: &[String]) -> std::process::Command {
+    let mut command = match session.runtime {
+        Runtime::OpenCode => {
+            let mut command = std::process::Command::new("opencode");
+            command.args(["-s", &session.id]);
+            command
+        }
+        Runtime::Agy => {
+            let mut command = std::process::Command::new("agy");
+            command.args(["--conversation", &session.id]);
+            command
+        }
+    };
+    command.args(args);
+    command
+}
+
+/// Replaces this process with the runtime, so the session owns the terminal.
+fn exec_session(session: &Session, args: &[String]) -> Result<()> {
+    let mut command = runtime_command(session, args);
+    command
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = command.exec();
+        Err(anyhow::anyhow!(
+            "launching {} for {}:{}: {err}",
+            command.get_program().to_string_lossy(),
+            session.runtime.as_str(),
+            session.id
+        ))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let status = command.status()?;
+        if !status.success() {
+            bail!("runtime exited with {status}");
+        }
+        Ok(())
     }
 }
 
@@ -1313,6 +1414,54 @@ mod tests {
         let conflict =
             Cli::try_parse_from(["arferry", "session", "ls", "-u", "--agent", "x"]).unwrap_err();
         assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn session_exec_parses_and_passes_args_through() {
+        let cli = Cli::try_parse_from([
+            "arferry",
+            "session",
+            "exec",
+            "ses_daed8e46",
+            "--switch",
+            "--",
+            "-p",
+            "summarize this",
+        ])
+        .expect("parse");
+
+        assert!(matches!(
+            cli.command,
+            Command::Session {
+                command: SessionCommand::Exec {
+                    ref id,
+                    runtime: None,
+                    switch: true,
+                    ref args,
+                }
+            } if id == "ses_daed8e46" && args == &["-p".to_owned(), "summarize this".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn runtime_commands_resume_each_runtime_natively() {
+        let mut opencode = fake_session("ses_daed8e46", None, "/w");
+        opencode.runtime = Runtime::OpenCode;
+        let command = runtime_command(&opencode, &[]);
+        assert_eq!(command.get_program(), "opencode");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["-s", "ses_daed8e46"]
+        );
+
+        let agy = fake_session("34b48908", None, "/w");
+        let command = runtime_command(&agy, &["-p".to_owned(), "hi".to_owned()]);
+        assert_eq!(command.get_program(), "agy");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["--conversation", "34b48908", "-p", "hi"]);
     }
 
     fn fake_session(id: &str, parent: Option<&str>, ws: &str) -> Session {
