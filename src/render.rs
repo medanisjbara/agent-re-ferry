@@ -106,37 +106,31 @@ fn human_bytes(bytes: usize) -> String {
     }
 }
 
-pub fn table(sessions: &[Session]) -> Result<()> {
+pub fn ids(sessions: &[Session]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    let (ordered, _) = order_tree(sessions);
+    for (_, session) in ordered {
+        writeln!(out, "{}", session.id)?;
+    }
+    Ok(())
+}
+
+pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
     let mut out = io::stdout().lock();
     if sessions.is_empty() {
-        writeln!(out, "no sessions")?;
+        if hidden_subagents > 0 {
+            writeln!(
+                out,
+                "no root sessions ({hidden_subagents} subagents hidden; pass -a to show)"
+            )?;
+        } else {
+            writeln!(out, "no sessions")?;
+        }
         return Ok(());
     }
 
     let now = Utc::now();
-    let known: HashSet<(Runtime, &str)> = sessions
-        .iter()
-        .map(|session| (session.runtime, session.id.as_str()))
-        .collect();
-    let mut children: HashMap<(Runtime, &str), Vec<&Session>> = HashMap::new();
-    let mut roots: Vec<&Session> = Vec::new();
-    for session in sessions {
-        match session.parent.as_deref() {
-            Some(parent) if known.contains(&(session.runtime, parent)) => {
-                children
-                    .entry((session.runtime, parent))
-                    .or_default()
-                    .push(session);
-            }
-            _ => roots.push(session),
-        }
-    }
-
-    let root_count = roots.len();
-    let mut ordered: Vec<(u32, &Session)> = Vec::new();
-    for root in roots {
-        push_tree(root, 0, &children, &mut ordered);
-    }
+    let (ordered, root_count) = order_tree(sessions);
 
     let rows: Vec<Row> = ordered
         .iter()
@@ -178,16 +172,51 @@ pub fn table(sessions: &[Session]) -> Result<()> {
     }
 
     let subagents = sessions.len() - root_count;
-    write!(
-        out,
-        "\n{} sessions · {root_count} roots · {subagents} subagent",
-        sessions.len()
-    )?;
+    if hidden_subagents > 0 {
+        write!(
+            out,
+            "\n{} sessions ({hidden_subagents} subagents hidden; pass -a to show)",
+            sessions.len()
+        )?;
+    } else {
+        write!(
+            out,
+            "\n{} sessions · {root_count} roots · {subagents} subagent",
+            sessions.len()
+        )?;
+    }
     if sessions.iter().any(|session| session.last_for_workspace) {
         write!(out, " · * = last in workspace")?;
     }
     writeln!(out)?;
     Ok(())
+}
+
+fn order_tree(sessions: &[Session]) -> (Vec<(u32, &Session)>, usize) {
+    let known: HashSet<(Runtime, &str)> = sessions
+        .iter()
+        .map(|session| (session.runtime, session.id.as_str()))
+        .collect();
+    let mut children: HashMap<(Runtime, &str), Vec<&Session>> = HashMap::new();
+    let mut roots: Vec<&Session> = Vec::new();
+    for session in sessions {
+        match session.parent.as_deref() {
+            Some(parent) if known.contains(&(session.runtime, parent)) => {
+                children
+                    .entry((session.runtime, parent))
+                    .or_default()
+                    .push(session);
+            }
+            _ => roots.push(session),
+        }
+    }
+
+    let root_count = roots.len();
+    let mut ordered = Vec::with_capacity(sessions.len());
+    for root in roots {
+        push_tree(root, 0, &children, &mut ordered);
+    }
+    (ordered, root_count)
 }
 
 struct Row {
