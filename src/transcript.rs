@@ -221,6 +221,131 @@ pub fn summarize_input(
     Some(short)
 }
 
+/// Deterministic 64-bit FNV-1a content fingerprint for cursor verification across runs.
+pub fn event_hash(event: &Event) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn feed(state: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *state ^= u64::from(b);
+            *state = state.wrapping_mul(PRIME);
+        }
+        *state ^= 0xff;
+        *state = state.wrapping_mul(PRIME);
+    }
+
+    let mut hash = OFFSET;
+    feed(&mut hash, event.id.as_bytes());
+    feed(&mut hash, event.kind.label().as_bytes());
+    if let Some(text) = &event.text {
+        feed(&mut hash, text.as_bytes());
+    }
+    if let Some(tool) = &event.tool {
+        feed(&mut hash, tool.name.as_bytes());
+        feed(&mut hash, tool.status.as_bytes());
+        if let Some(cmd) = &tool.command {
+            feed(&mut hash, cmd.as_bytes());
+        }
+        for path in &tool.paths {
+            feed(&mut hash, path.as_bytes());
+        }
+        if let Some(input) = &tool.input {
+            feed(&mut hash, input.as_bytes());
+        }
+        if let Some(output) = &tool.output {
+            feed(&mut hash, output.as_bytes());
+        }
+        if let Some(error) = &tool.error {
+            feed(&mut hash, error.as_bytes());
+        }
+    }
+    format!("{hash:016x}")
+}
+
+#[derive(Debug, Clone)]
+pub struct Watermark {
+    pub event_id: String,
+    pub event_hash: String,
+    pub events_seen: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeltaSlice {
+    pub total_events: usize,
+    pub skipped_events: usize,
+    pub cursor_reset: bool,
+    pub watermark: Option<Watermark>,
+    pub digest: Digest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HopDelta {
+    pub seq: u32,
+    pub total_events: usize,
+    pub skipped_events: usize,
+    pub cursor_reset: bool,
+    pub digest: Digest,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDigest {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub target_runtime: String,
+    pub target_session_id: String,
+    pub total_unseen_events: usize,
+    pub hops: Vec<HopDelta>,
+}
+
+/// Slices a reduced `Digest` to only events unseen since `cursor = (last_event_id, last_event_hash)`.
+///
+/// If the previous cursor event vanished or changed (e.g. after compaction/rewriting),
+/// slices from the newest `Compaction` event onward (inclusive) or resets from the start
+/// with `cursor_reset = true` so history is never silently skipped.
+pub fn slice_delta(mut digest: Digest, cursor: Option<(&str, &str)>) -> DeltaSlice {
+    let total_events = digest.events.len();
+    let watermark = digest.events.last().map(|last| Watermark {
+        event_id: last.id.clone(),
+        event_hash: event_hash(last),
+        events_seen: total_events,
+    });
+
+    let (start_idx, cursor_reset) = match cursor {
+        None => (0, false),
+        Some((last_id, last_hash)) => {
+            if let Some(pos) = digest.events.iter().position(|e| e.id == last_id) {
+                if event_hash(&digest.events[pos]) == last_hash {
+                    (pos + 1, false)
+                } else {
+                    (fallback_compaction_start(&digest.events[..=pos]), true)
+                }
+            } else {
+                (fallback_compaction_start(&digest.events), true)
+            }
+        }
+    };
+
+    if start_idx > 0 {
+        digest.events = digest.events.split_off(start_idx);
+    }
+
+    DeltaSlice {
+        total_events,
+        skipped_events: start_idx,
+        cursor_reset,
+        watermark,
+        digest,
+    }
+}
+
+fn fallback_compaction_start(events: &[Event]) -> usize {
+    events
+        .iter()
+        .rposition(|e| e.kind == EventKind::Compaction)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +370,80 @@ mod tests {
         };
         assert!((stats.reduction_percent() - 75.0).abs() < 1e-6);
         assert_eq!(ReductionStats::default().reduction_percent(), 0.0);
+    }
+
+    fn text_event(id: &str, kind: EventKind, text: &str) -> Event {
+        Event {
+            id: id.to_owned(),
+            ts: None,
+            kind,
+            text: Some(text.to_owned()),
+            tool: None,
+        }
+    }
+
+    fn make_digest(events: Vec<Event>) -> Digest {
+        Digest {
+            runtime: Runtime::OpenCode,
+            session_id: "ses_test".to_owned(),
+            title: None,
+            workspace: None,
+            stats: ReductionStats::default(),
+            events,
+        }
+    }
+
+    #[test]
+    fn slice_delta_advances_cleanly_and_returns_empty_on_second_pass() {
+        let ev1 = text_event("e1", EventKind::User, "hello");
+        let ev2 = text_event("e2", EventKind::Assistant, "hi");
+        let ev3 = text_event("e3", EventKind::User, "next");
+
+        let first = slice_delta(make_digest(vec![ev1.clone(), ev2.clone()]), None);
+        assert_eq!(first.digest.events.len(), 2);
+        assert_eq!(first.skipped_events, 0);
+        assert!(!first.cursor_reset);
+        let wm = first.watermark.expect("watermark");
+        assert_eq!(wm.event_id, "e2");
+
+        // Re-running at same state yields empty delta.
+        let second = slice_delta(
+            make_digest(vec![ev1.clone(), ev2.clone()]),
+            Some((&wm.event_id, &wm.event_hash)),
+        );
+        assert!(second.digest.events.is_empty());
+        assert_eq!(second.skipped_events, 2);
+        assert!(!second.cursor_reset);
+
+        // Appending e3 yields only e3.
+        let third = slice_delta(
+            make_digest(vec![ev1, ev2, ev3]),
+            Some((&wm.event_id, &wm.event_hash)),
+        );
+        assert_eq!(third.digest.events.len(), 1);
+        assert_eq!(third.digest.events[0].id, "e3");
+        assert!(!third.cursor_reset);
+    }
+
+    #[test]
+    fn slice_delta_resumes_from_compaction_if_cursor_disappears() {
+        let comp = text_event("c1", EventKind::Compaction, "summary");
+        let after = text_event("e5", EventKind::User, "continue");
+
+        let sliced = slice_delta(
+            make_digest(vec![text_event("e0", EventKind::User, "old"), comp, after]),
+            Some(("gone_id", "0000000000000000")),
+        );
+        assert!(sliced.cursor_reset);
+        assert_eq!(sliced.skipped_events, 1);
+        assert_eq!(
+            sliced
+                .digest
+                .events
+                .iter()
+                .map(|e| e.id.as_str())
+                .collect::<Vec<_>>(),
+            ["c1", "e5"]
+        );
     }
 }

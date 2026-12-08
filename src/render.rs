@@ -8,7 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::model::{AgentDetail, AgentSummary, Persona, PersonaDetail, Runtime, Session};
-use crate::transcript::{Digest, EventKind};
+use crate::transcript::{AgentDigest, Digest, Event, EventKind};
 
 const MAX_TITLE: usize = 64;
 const MAX_WORKSPACE: usize = 28;
@@ -51,8 +51,60 @@ pub fn digest_text(digest: &Digest) -> Result<()> {
         stats.tool_outputs_truncated,
     )?;
     writeln!(out, "{}", "-".repeat(80))?;
+    write_events(&mut out, &digest.events)
+}
 
-    for event in &digest.events {
+pub fn agent_digest_text(digest: &AgentDigest, marked_seen: bool) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent:  {} ({})", digest.agent_name, digest.agent_id)?;
+    let target = if digest.target_runtime == "*" {
+        "global".to_owned()
+    } else {
+        format!("{}:{}", digest.target_runtime, digest.target_session_id)
+    };
+    writeln!(
+        out,
+        "target: {target} · {} unseen event(s) across {} hop(s){}",
+        digest.total_unseen_events,
+        digest.hops.len(),
+        if marked_seen { " · marked seen" } else { "" }
+    )?;
+    if digest.total_unseen_events == 0 {
+        writeln!(out, "\n(up to date — no unseen events)")?;
+        return Ok(());
+    }
+
+    for hop in &digest.hops {
+        writeln!(out, "\n{}", "=".repeat(80))?;
+        writeln!(
+            out,
+            "hop {}: {}:{} (+{} unseen / {} total, skipped {}{})",
+            hop.seq,
+            hop.digest.runtime.as_str(),
+            hop.digest.session_id,
+            hop.digest.events.len(),
+            hop.total_events,
+            hop.skipped_events,
+            if hop.cursor_reset {
+                ", cursor reset"
+            } else {
+                ""
+            }
+        )?;
+        if let Some(title) = &hop.digest.title {
+            writeln!(out, "title: {title}")?;
+        }
+        if hop.digest.events.is_empty() {
+            writeln!(out, "(no new events)")?;
+            continue;
+        }
+        write_events(&mut out, &hop.digest.events)?;
+    }
+    Ok(())
+}
+
+fn write_events(out: &mut impl Write, events: &[Event]) -> Result<()> {
+    for event in events {
         let ts = event
             .ts
             .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
@@ -338,6 +390,24 @@ pub fn agent_show(detail: &AgentDetail) -> Result<()> {
             hop.session_id,
             ws
         )?;
+    }
+    if !detail.cursors.is_empty() {
+        writeln!(out, "\ncursors ({}):", detail.cursors.len())?;
+        for c in &detail.cursors {
+            let target = if c.target_runtime == "*" {
+                "global".to_owned()
+            } else {
+                format!("{}:{}", c.target_runtime, short_id(&c.target_session_id))
+            };
+            writeln!(
+                out,
+                "  {}:{} -> {target}  ({} seen, last={})",
+                c.source_runtime.as_str(),
+                short_id(&c.source_session_id),
+                c.events_seen,
+                c.last_event_id
+            )?;
+        }
     }
     Ok(())
 }
