@@ -9,6 +9,7 @@ publish = false
 anyhow = "1.0.105"
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4.6.12"
 libc = "0.2.191"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }

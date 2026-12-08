@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use model::{AgentStatus, Runtime, Session, Source, resolve_in_source};
 
 #[derive(Debug, Parser)]
@@ -45,6 +45,12 @@ enum Command {
     Debug {
         #[command(subcommand)]
         command: DebugCommand,
+    },
+    /// Print a shell completion script.
+    Completion {
+        /// Shell to generate completions for.
+        #[arg(value_enum)]
+        shell: ShellArg,
     },
 }
 
@@ -345,6 +351,28 @@ enum DebugCommand {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Elvish,
+    #[value(name = "powershell")]
+    PowerShell,
+}
+
+impl From<ShellArg> for clap_complete::Shell {
+    fn from(arg: ShellArg) -> Self {
+        match arg {
+            ShellArg::Bash => Self::Bash,
+            ShellArg::Zsh => Self::Zsh,
+            ShellArg::Fish => Self::Fish,
+            ShellArg::Elvish => Self::Elvish,
+            ShellArg::PowerShell => Self::PowerShell,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum RuntimeArg {
     Agy,
     #[value(name = "opencode")]
@@ -385,6 +413,12 @@ fn main() -> Result<()> {
         } => {
             let dump = ledger::Store::from_env()?.dump()?;
             render::json(&dump)
+        }
+        Command::Completion { shell } => {
+            let mut command = Cli::command();
+            let shell: clap_complete::Shell = shell.into();
+            clap_complete::generate(shell, &mut command, "arferry", &mut std::io::stdout());
+            Ok(())
         }
     }
 }
@@ -1180,7 +1214,6 @@ fn restore_sigpipe() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
     use clap::error::ErrorKind;
 
     #[test]
