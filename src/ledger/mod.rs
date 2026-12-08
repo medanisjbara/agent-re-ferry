@@ -15,11 +15,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 
 use crate::model::{
     AgentDetail, AgentHop, AgentStatus, AgentSummary, CursorRecord, LedgerDump, Persona,
-    PersonaDetail, Runtime,
+    PersonaDetail, Runtime, SnapshotRecord,
 };
 
 pub const HOME_ENV: &str = "ARFERRY_HOME";
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct CursorUpdate<'a> {
@@ -617,6 +617,89 @@ impl Store {
         }
     }
 
+    /// Indexes a snapshot written by `snapshot::Store`.
+    pub fn upsert_snapshot(
+        &self,
+        digest: &crate::transcript::Digest,
+        file: &str,
+    ) -> Result<SnapshotRecord> {
+        let Some(watermark) = crate::transcript::event_watermark(&digest.events) else {
+            bail!(
+                "cannot snapshot {}:{} with no events",
+                digest.runtime.as_str(),
+                digest.session_id
+            );
+        };
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "insert into session_snapshots
+                (runtime, session_id, last_event_id, last_event_hash, events_seen, file, captured_at)
+             values (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             on conflict(runtime, session_id) do update set
+                last_event_id = excluded.last_event_id,
+                last_event_hash = excluded.last_event_hash,
+                events_seen = excluded.events_seen,
+                file = excluded.file,
+                captured_at = excluded.captured_at",
+            params![
+                digest.runtime.as_str(),
+                digest.session_id,
+                watermark.event_id,
+                watermark.event_hash,
+                watermark.events_seen as i64,
+                file,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        let record =
+            load_snapshot(&tx, digest.runtime, &digest.session_id)?.expect("snapshot just written");
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Resolves an exact or unique-prefix session id against stored snapshots.
+    pub fn find_snapshot(
+        &self,
+        runtime: Runtime,
+        id_or_prefix: &str,
+    ) -> Result<Option<SnapshotRecord>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(None);
+        };
+        if let Some(exact) = load_snapshot(&conn, runtime, id_or_prefix)? {
+            return Ok(Some(exact));
+        }
+        let mut stmt = conn.prepare(
+            "select runtime, session_id, last_event_id, last_event_hash, events_seen, file, captured_at
+             from session_snapshots
+             where runtime = ?1 and substr(session_id, 1, length(?2)) = ?2
+             order by session_id asc
+             limit 10",
+        )?;
+        let matches = stmt
+            .query_map(params![runtime.as_str(), id_or_prefix], row_to_snapshot)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches.into_iter().next().expect("one match"))),
+            _ => {
+                let ids: Vec<&str> = matches.iter().map(|m| m.session_id.as_str()).collect();
+                bail!(
+                    "ambiguous snapshot prefix '{id_or_prefix}': {}",
+                    ids.join(", ")
+                )
+            }
+        }
+    }
+
+    pub fn list_snapshots(&self) -> Result<Vec<SnapshotRecord>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(Vec::new());
+        };
+        load_snapshots(&conn)
+    }
+
     pub fn load_cursors_for_target(
         &self,
         agent_id: &str,
@@ -700,6 +783,7 @@ impl Store {
                 personas: Vec::new(),
                 agents: Vec::new(),
                 cursors: Vec::new(),
+                snapshots: Vec::new(),
             });
         };
         let schema_version: u32 = conn.query_row("pragma user_version", [], |row| row.get(0))?;
@@ -713,11 +797,13 @@ impl Store {
             agents.push(load_agent_detail(&conn, &id)?);
         }
         let cursors = load_cursors_for_agent(&conn, None)?;
+        let snapshots = load_snapshots(&conn)?;
         Ok(LedgerDump {
             schema_version,
             personas,
             agents,
             cursors,
+            snapshots,
         })
     }
 }
@@ -796,6 +882,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "alter table agents add column current_runtime text;
              alter table agents add column current_session_id text;
              pragma user_version = 3;",
+        )?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "create table if not exists session_snapshots (
+                runtime text not null,
+                session_id text not null,
+                last_event_id text not null,
+                last_event_hash text not null,
+                events_seen integer not null,
+                file text not null,
+                captured_at text not null,
+                primary key (runtime, session_id)
+            );
+            pragma user_version = 4;",
         )?;
     }
     tx.commit()?;
@@ -1134,6 +1235,54 @@ fn load_cursors_for_agent(conn: &Connection, agent_id: Option<&str>) -> Result<V
         }
     }
     Ok(rows)
+}
+
+fn load_snapshots(conn: &Connection) -> Result<Vec<SnapshotRecord>> {
+    let mut stmt = conn.prepare(
+        "select runtime, session_id, last_event_id, last_event_hash, events_seen, file, captured_at
+         from session_snapshots
+         order by captured_at desc",
+    )?;
+    let rows = stmt
+        .query_map([], row_to_snapshot)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn load_snapshot(
+    conn: &Connection,
+    runtime: Runtime,
+    session_id: &str,
+) -> Result<Option<SnapshotRecord>> {
+    Ok(conn
+        .query_row(
+            "select runtime, session_id, last_event_id, last_event_hash, events_seen, file, captured_at
+             from session_snapshots
+             where runtime = ?1 and session_id = ?2",
+            params![runtime.as_str(), session_id],
+            row_to_snapshot,
+        )
+        .optional()?)
+}
+
+fn row_to_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<SnapshotRecord> {
+    let runtime_raw: String = row.get(0)?;
+    let runtime = Runtime::parse(&runtime_raw)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+    let events_seen: i64 = row.get(4)?;
+    let captured_raw: String = row.get(6)?;
+    let captured_at = DateTime::parse_from_rfc3339(&captured_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    Ok(SnapshotRecord {
+        runtime,
+        session_id: row.get(1)?,
+        last_event_id: row.get(2)?,
+        last_event_hash: row.get(3)?,
+        events_seen: events_seen.max(0) as usize,
+        file: row.get(5)?,
+        captured_at,
+    })
 }
 
 fn row_to_cursor(row: &rusqlite::Row<'_>) -> rusqlite::Result<CursorRecord> {

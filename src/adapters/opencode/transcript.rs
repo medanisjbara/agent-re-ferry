@@ -390,7 +390,14 @@ fn reduce_tool_part(part: &Value, options: ReduceOptions, stats: &mut ReductionS
     let raw_input = state.get("input");
     let command = raw_input.and_then(extract_command);
     let paths = raw_input.map(extract_paths).unwrap_or_default();
-    let input = raw_input.and_then(|val| summarize_input(val, options.max_tool_input_chars, stats));
+    let input = raw_input.and_then(|val| {
+        summarize_input(
+            val,
+            options.max_tool_input_chars,
+            options.compact_file_bodies,
+            stats,
+        )
+    });
 
     let raw_output = extract_tool_output(state);
     let output = raw_output.map(|text| {

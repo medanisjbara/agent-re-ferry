@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Runtime {
     Agy,
@@ -171,6 +171,19 @@ pub struct AgentSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Index entry for a stored, full-fidelity snapshot of a native session.
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotRecord {
+    pub runtime: Runtime,
+    pub session_id: String,
+    pub last_event_id: String,
+    pub last_event_hash: String,
+    pub events_seen: usize,
+    /// File name under `$XDG_DATA_HOME/arferry/snapshots/`.
+    pub file: String,
+    pub captured_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct CursorRecord {
     pub agent_id: String,
@@ -220,4 +233,5 @@ pub struct LedgerDump {
     pub personas: Vec<Persona>,
     pub agents: Vec<AgentDetail>,
     pub cursors: Vec<CursorRecord>,
+    pub snapshots: Vec<SnapshotRecord>,
 }

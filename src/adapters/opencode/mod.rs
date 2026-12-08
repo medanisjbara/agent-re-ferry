@@ -21,6 +21,19 @@ use crate::transcript::{Digest, ReduceOptions};
 /// Overrides the OpenCode data root (used by tests and custom setups).
 pub const HOME_ENV: &str = "ARFERRY_OPENCODE_HOME";
 
+/// Deletes a native session through the supported CLI. OpenCode cascades into
+/// child sessions, so callers must only pass leaves they have snapshotted.
+pub fn delete_session(id: &str) -> Result<()> {
+    let status = std::process::Command::new("opencode")
+        .args(["session", "delete", id])
+        .status()
+        .context("running 'opencode session delete' (is opencode on PATH?)")?;
+    if !status.success() {
+        bail!("'opencode session delete {id}' exited with {status}");
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct Store {
     root: PathBuf,
@@ -476,6 +489,7 @@ mod tests {
                 ReduceOptions {
                     max_tool_input_chars: 200,
                     max_tool_output_chars: 40,
+                    compact_file_bodies: true,
                 },
             )
             .expect("digest");

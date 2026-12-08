@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::Runtime;
@@ -14,6 +14,8 @@ use crate::model::Runtime;
 pub struct ReduceOptions {
     pub max_tool_input_chars: usize,
     pub max_tool_output_chars: usize,
+    /// Replace large file bodies (`content`, `newString`, ...) with their char count.
+    pub compact_file_bodies: bool,
 }
 
 impl Default for ReduceOptions {
@@ -21,25 +23,37 @@ impl Default for ReduceOptions {
         Self {
             max_tool_input_chars: 280,
             max_tool_output_chars: 400,
+            compact_file_bodies: true,
+        }
+    }
+}
+
+impl ReduceOptions {
+    /// No display truncation: what a snapshot that may become the only copy keeps.
+    pub fn snapshot() -> Self {
+        Self {
+            max_tool_input_chars: usize::MAX,
+            max_tool_output_chars: usize::MAX,
+            compact_file_bodies: false,
         }
     }
 }
 
 /// Complete reduced digest of a single session's transcript.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Digest {
     pub runtime: Runtime,
     pub session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
     pub stats: ReductionStats,
     pub events: Vec<Event>,
 }
 
 /// Accounting of what was kept, dropped, and truncated so a consumer knows what it is missing.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReductionStats {
     pub raw_bytes: usize,
     pub reduced_bytes: usize,
@@ -64,19 +78,19 @@ impl ReductionStats {
 }
 
 /// One normalized timeline event from any runtime.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<DateTime<Utc>>,
     pub kind: EventKind,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolEvent>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
     User,
@@ -104,19 +118,19 @@ impl EventKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolEvent {
     pub name: String,
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -135,7 +149,7 @@ impl ToolEvent {
 pub struct DigestSummary {
     pub session_id: String,
     pub runtime: Runtime,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub events: usize,
     pub user: usize,
@@ -242,6 +256,7 @@ pub fn extract_paths(input: &Value) -> Vec<String> {
 pub fn summarize_input(
     input: &Value,
     max_chars: usize,
+    compact_file_bodies: bool,
     stats: &mut ReductionStats,
 ) -> Option<String> {
     let Value::Object(map) = input else {
@@ -264,16 +279,18 @@ pub fn summarize_input(
     // entire source files into the reduced timeline.
     let mut compact = serde_json::Map::with_capacity(map.len());
     for (key, value) in map {
-        if matches!(
-            key.as_str(),
-            "content"
-                | "Content"
-                | "newString"
-                | "oldString"
-                | "Replacement"
-                | "Target"
-                | "CodeContent"
-        ) && let Some(text) = value.as_str()
+        if compact_file_bodies
+            && matches!(
+                key.as_str(),
+                "content"
+                    | "Content"
+                    | "newString"
+                    | "oldString"
+                    | "Replacement"
+                    | "Target"
+                    | "CodeContent"
+            )
+            && let Some(text) = value.as_str()
             && text.len() > 80
         {
             stats.tool_inputs_truncated += 1;
@@ -388,11 +405,7 @@ pub struct AgentDigest {
 /// with `cursor_reset = true` so history is never silently skipped.
 pub fn slice_delta(mut digest: Digest, cursor: Option<(&str, &str)>) -> DeltaSlice {
     let total_events = digest.events.len();
-    let watermark = digest.events.last().map(|last| Watermark {
-        event_id: last.id.clone(),
-        event_hash: event_hash(last),
-        events_seen: total_events,
-    });
+    let watermark = event_watermark(&digest.events);
 
     let (start_idx, cursor_reset) = match cursor {
         None => (0, false),
@@ -420,6 +433,16 @@ pub fn slice_delta(mut digest: Digest, cursor: Option<(&str, &str)>) -> DeltaSli
         watermark,
         digest,
     }
+}
+
+/// Cursor watermark for a reduced timeline: the last event and its fingerprint.
+pub fn event_watermark(events: &[Event]) -> Option<Watermark> {
+    let last = events.last()?;
+    Some(Watermark {
+        event_id: last.id.clone(),
+        event_hash: event_hash(last),
+        events_seen: events.len(),
+    })
 }
 
 fn fallback_compaction_start(events: &[Event]) -> usize {
@@ -512,6 +535,32 @@ mod tests {
         assert_eq!(summary.errors, 1);
         assert_eq!(summary.files, 2);
         assert!(summary.reduced_bytes > 0);
+    }
+
+    #[test]
+    fn digest_round_trips_through_json_with_omitted_optionals() {
+        let digest = make_digest(vec![Event {
+            id: "t1".to_owned(),
+            ts: None,
+            kind: EventKind::ToolCall,
+            text: None,
+            tool: Some(ToolEvent {
+                name: "edit".to_owned(),
+                status: "completed".to_owned(),
+                command: None,
+                paths: Vec::new(),
+                input: None,
+                output: None,
+                error: None,
+            }),
+        }]);
+
+        let json = serde_json::to_vec(&digest).expect("serialize");
+        let back: Digest = serde_json::from_slice(&json).expect("deserialize");
+
+        assert_eq!(back.events.len(), 1);
+        assert!(back.events[0].tool.as_ref().expect("tool").paths.is_empty());
+        assert!(back.events[0].text.is_none());
     }
 
     #[test]

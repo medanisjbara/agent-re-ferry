@@ -1,11 +1,13 @@
 //! arferry — move an agent's continuity across runtimes.
 
 mod adapters;
+mod gc;
 mod handoff;
 mod ledger;
 mod model;
 mod paths;
 mod render;
+mod snapshot;
 mod transcript;
 
 use std::collections::{HashMap, HashSet};
@@ -45,6 +47,27 @@ enum Command {
     Debug {
         #[command(subcommand)]
         command: DebugCommand,
+    },
+    /// Reclaim native sessions, keeping a snapshot of everything deleted.
+    Gc {
+        /// Delete the planned sessions after a Y/N confirmation.
+        #[arg(long)]
+        apply: bool,
+        /// Only include sessions from this runtime.
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
+        /// Also target sessions no agent owns.
+        #[arg(long)]
+        unlinked: bool,
+        /// Also target runtime-archived sessions.
+        #[arg(long)]
+        archived: bool,
+        /// Also target sessions still attached to an agent (snapshot first).
+        #[arg(long)]
+        include_active: bool,
+        /// Emit the plan as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Print a shell completion script.
     Completion {
@@ -455,6 +478,21 @@ fn main() -> Result<()> {
             let dump = ledger::Store::from_env()?.dump()?;
             render::json(&dump)
         }
+        Command::Gc {
+            apply,
+            runtime,
+            unlinked,
+            archived,
+            include_active,
+            json,
+        } => run_gc(
+            apply,
+            runtime.map(Into::into),
+            unlinked,
+            archived,
+            include_active,
+            json,
+        ),
         Command::Completion { shell } => {
             let mut command = Cli::command();
             let shell: clap_complete::Shell = shell.into();
@@ -577,6 +615,42 @@ fn run_agent(command: AgentCommand) -> Result<()> {
             render_agent_detail(&detail, json)
         }
     }
+}
+
+fn run_gc(
+    apply: bool,
+    runtime: Option<Runtime>,
+    unlinked: bool,
+    archived: bool,
+    include_active: bool,
+    json: bool,
+) -> Result<()> {
+    let plan = gc::plan(&gc::Options {
+        runtime,
+        unlinked,
+        archived,
+        include_active,
+    })?;
+    if !apply {
+        return if json {
+            render::json(&plan)
+        } else {
+            render::gc_plan(&plan)
+        };
+    }
+    if json {
+        bail!("--json describes the plan; --apply asks for confirmation instead");
+    }
+    if plan.candidates.is_empty() {
+        println!("nothing to delete");
+        return Ok(());
+    }
+    confirm(&format!(
+        "delete {} native session(s)? Their snapshots are kept, the native sessions are not. (Y/N) ",
+        plan.candidates.len()
+    ))?;
+    let report = gc::apply(&plan.candidates)?;
+    render::gc_report(&report)
 }
 
 /// Asks a yes/no question with no preselected answer; anything but yes aborts.
@@ -800,6 +874,28 @@ fn run_handoff_brief(
     Ok(())
 }
 
+/// Persists a full-fidelity snapshot of every hop a commit just accepted.
+fn snapshot_hops(digest: &transcript::AgentDigest) -> Result<()> {
+    if digest.hops.is_empty() {
+        return Ok(());
+    }
+    let ledger = ledger::Store::from_env()?;
+    let snapshots = snapshot::Store::from_env()?;
+    for hop in &digest.hops {
+        if hop.digest.events.is_empty() {
+            continue;
+        }
+        let full = digest_native_session(
+            hop.digest.runtime,
+            &hop.digest.session_id,
+            transcript::ReduceOptions::snapshot(),
+        )?;
+        let file = snapshots.write(&full)?;
+        ledger.upsert_snapshot(&full, &file)?;
+    }
+    Ok(())
+}
+
 fn run_handoff_commit(store: &ledger::Store, agent: &str) -> Result<()> {
     let detail = store.show_agent(agent)?;
     let (runtime, session_id) = resolve_head(&detail)?;
@@ -819,6 +915,7 @@ fn run_handoff_commit(store: &ledger::Store, agent: &str) -> Result<()> {
         return Ok(());
     }
     mark_watermarks(store, &delta.digest, &delta.watermarks)?;
+    snapshot_hops(&delta.digest)?;
     render::handoff_commit(&delta.digest)
 }
 
@@ -1179,9 +1276,24 @@ fn digest_native_session(
     id_or_prefix: &str,
     options: transcript::ReduceOptions,
 ) -> Result<transcript::Digest> {
-    match runtime {
+    let native = match runtime {
         Runtime::OpenCode => adapters::opencode::Store::from_env()?.digest(id_or_prefix, options),
         Runtime::Agy => adapters::agy::Store::from_env()?.digest(id_or_prefix, options),
+    };
+    match native {
+        Ok(digest) => Ok(digest),
+        Err(err) => {
+            let Some(record) = ledger::Store::from_env()?.find_snapshot(runtime, id_or_prefix)?
+            else {
+                return Err(err);
+            };
+            eprintln!(
+                "warning: native session unavailable ({err}); using snapshot {} captured at {}",
+                record.file,
+                record.captured_at.format("%Y-%m-%d %H:%M:%S UTC")
+            );
+            snapshot::Store::from_env()?.read(&record.file)
+        }
     }
 }
 
