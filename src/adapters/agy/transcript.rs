@@ -245,6 +245,7 @@ fn reduce_jsonl(meta: &ConversationMeta, raw: &str, options: ReduceOptions) -> R
                         input: summarize_input(
                             &normalized,
                             options.max_tool_input_chars,
+                            options.compact_file_bodies,
                             &mut stats,
                         ),
                     });

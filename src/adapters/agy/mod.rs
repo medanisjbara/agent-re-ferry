@@ -9,9 +9,9 @@
 pub mod transcript;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags};
 
@@ -68,6 +68,99 @@ impl Store {
             }
         }
     }
+
+    /// Deletes a leaf conversation from disk and from every index agy reads.
+    ///
+    /// Refuses when agy may still hold it (presence lock, busy WAL) or when it
+    /// has child subagent conversations: deleting a parent would take the
+    /// children with it, and arferry only deletes what it snapshotted.
+    pub fn delete_conversation(&self, id: &str) -> Result<DeleteReport> {
+        let mut report = DeleteReport::default();
+
+        let presence = self.root.join("presence").join(format!("{id}.lock"));
+        if presence.exists() {
+            bail!(
+                "refusing to delete {id}: {} exists (close agy first)",
+                presence.display()
+            );
+        }
+
+        let summaries = self.summaries_db();
+        if summaries.exists() {
+            let conn = Connection::open(&summaries)
+                .with_context(|| format!("opening {}", summaries.display()))?;
+            let children: Vec<String> = conn
+                .prepare(
+                    "select conversation_id from conversation_summaries
+                     where parent_conversation_id = ?1",
+                )?
+                .query_map([id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !children.is_empty() {
+                bail!(
+                    "refusing to delete {id}: it has {} child conversation(s); delete the subagents first",
+                    children.len()
+                );
+            }
+        }
+
+        let metadata = self.root.join("cache").join("conversation_metadata.json");
+        if let Some(warning) = cloud_warning(&metadata, id)? {
+            report.warnings.push(warning);
+        }
+
+        // Checkpoint first: committed data must not hide in a -wal we remove.
+        let db = self.root.join("conversations").join(format!("{id}.db"));
+        if db.exists() {
+            let conn =
+                Connection::open(&db).with_context(|| format!("opening {}", db.display()))?;
+            let busy: i64 =
+                conn.query_row("pragma wal_checkpoint(truncate)", [], |row| row.get(0))?;
+            if busy != 0 {
+                bail!(
+                    "refusing to delete {id}: {} is busy (close agy first)",
+                    db.display()
+                );
+            }
+            drop(conn);
+        }
+
+        for path in [
+            self.root.join("conversations").join(format!("{id}.db")),
+            self.root.join("conversations").join(format!("{id}.db-wal")),
+            self.root.join("conversations").join(format!("{id}.db-shm")),
+            self.root.join("annotations").join(format!("{id}.pbtxt")),
+            self.root.join("implicit").join(format!("{id}.pb")),
+            presence,
+        ] {
+            if path.exists() {
+                std::fs::remove_file(&path)
+                    .with_context(|| format!("removing {}", path.display()))?;
+                report.removed.push(path);
+            }
+        }
+        let brain = self.root.join("brain").join(id);
+        if brain.exists() {
+            std::fs::remove_dir_all(&brain)
+                .with_context(|| format!("removing {}", brain.display()))?;
+            report.removed.push(brain);
+        }
+
+        if summaries.exists() {
+            let conn = Connection::open(&summaries)
+                .with_context(|| format!("opening {}", summaries.display()))?;
+            conn.execute(
+                "delete from conversation_summaries where conversation_id = ?1",
+                [id],
+            )?;
+        }
+
+        prune_metadata(&metadata, id)?;
+        prune_last_conversations(&self.last_conversations_json(), id)?;
+        prune_history(&self.root.join("history.jsonl"), id)?;
+
+        Ok(report)
+    }
 }
 
 impl Source for Store {
@@ -118,6 +211,77 @@ impl Source for Store {
             .map(|row| row.into_session(&last_ids))
             .collect())
     }
+}
+
+/// What a conversation deletion removed, plus anything the user should know.
+#[derive(Debug, Default)]
+pub struct DeleteReport {
+    pub removed: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+}
+
+fn cloud_warning(path: &Path, id: &str) -> Result<Option<String>> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    let value: serde_json::Value = serde_json::from_str(&raw)?;
+    let cloud = value["conversations"][id]["summary"]["Cloud"]
+        .as_bool()
+        .unwrap_or(false);
+    Ok(cloud.then(|| {
+        format!("{id} is cloud-synced: deleting it locally does not delete the remote conversation")
+    }))
+}
+
+fn prune_metadata(path: &Path, id: &str) -> Result<()> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+    if let Some(conversations) = value
+        .get_mut("conversations")
+        .and_then(|v| v.as_object_mut())
+    {
+        conversations.remove(id);
+    }
+    write_json(path, &value)
+}
+
+fn prune_last_conversations(path: &Path, id: &str) -> Result<()> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let value: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)?;
+    let kept: serde_json::Map<_, _> = value
+        .into_iter()
+        .filter(|(_, target)| target.as_str() != Some(id))
+        .collect();
+    write_json(path, &kept)
+}
+
+fn prune_history(path: &Path, id: &str) -> Result<()> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let kept: Vec<&str> = raw
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .map(|obj| obj.get("conversationId").and_then(|v| v.as_str()) != Some(id))
+                .unwrap_or(true)
+        })
+        .collect();
+    let mut text = kept.join("\n");
+    if !kept.is_empty() {
+        text.push('\n');
+    }
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+}
+
+fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    let mut text = serde_json::to_string_pretty(value)?;
+    text.push('\n');
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
 }
 
 struct RawRow {
@@ -522,5 +686,107 @@ mod tests {
                 .to_string()
                 .contains("ambiguous agy conversation prefix")
         );
+    }
+
+    fn delete_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("cache")).expect("cache");
+        std::fs::create_dir_all(root.join("conversations")).expect("conversations");
+        std::fs::create_dir_all(root.join("brain/conv-1")).expect("brain");
+
+        let db = root.join("conversation_summaries.db");
+        let conn = Connection::open(&db).expect("summaries");
+        conn.execute_batch(
+            "create table conversation_summaries (
+                conversation_id text, parent_conversation_id text
+             );
+             insert into conversation_summaries values ('conv-1', '');",
+        )
+        .expect("schema");
+        drop(conn);
+        Connection::open(root.join("conversations/conv-1.db")).expect("conversation db");
+
+        std::fs::write(
+            root.join("cache/conversation_metadata.json"),
+            r#"{"conversations":{"conv-1":{"summary":{"Cloud":false}}}}"#,
+        )
+        .expect("metadata");
+        std::fs::write(
+            root.join("cache/last_conversations.json"),
+            r#"{"/work":"conv-1","/other":"conv-2"}"#,
+        )
+        .expect("last");
+        std::fs::write(
+            root.join("history.jsonl"),
+            "{\"conversationId\":\"conv-1\"}\n{\"conversationId\":\"conv-2\"}\n",
+        )
+        .expect("history");
+        dir
+    }
+
+    #[test]
+    fn delete_conversation_removes_files_and_indexes() {
+        let dir = delete_fixture();
+        let root = dir.path();
+
+        let report = Store::at(root)
+            .delete_conversation("conv-1")
+            .expect("delete");
+
+        assert!(report.warnings.is_empty());
+        assert!(report.removed.iter().any(|p| p.ends_with("conv-1.db")));
+        assert!(!root.join("conversations/conv-1.db").exists());
+        assert!(!root.join("brain/conv-1").exists());
+
+        let metadata: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("cache/conversation_metadata.json")).expect("read"),
+        )
+        .expect("json");
+        assert!(metadata["conversations"].get("conv-1").is_none());
+
+        let last: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("cache/last_conversations.json")).expect("read"),
+        )
+        .expect("json");
+        assert!(last.get("/work").is_none());
+        assert_eq!(last["/other"], "conv-2");
+
+        let history = std::fs::read_to_string(root.join("history.jsonl")).expect("read");
+        assert!(!history.contains("conv-1"));
+        assert!(history.contains("conv-2"));
+
+        let conn = Connection::open(root.join("conversation_summaries.db")).expect("summaries");
+        let rows: i64 = conn
+            .query_row("select count(*) from conversation_summaries", [], |r| {
+                r.get(0)
+            })
+            .expect("count");
+        assert_eq!(rows, 0);
+    }
+
+    #[test]
+    fn delete_conversation_refuses_parents_and_live_locks() {
+        let dir = delete_fixture();
+        let root = dir.path();
+
+        let conn = Connection::open(root.join("conversation_summaries.db")).expect("summaries");
+        conn.execute(
+            "insert into conversation_summaries values ('conv-1-child', 'conv-1')",
+            [],
+        )
+        .expect("child");
+        drop(conn);
+        let refused = Store::at(root)
+            .delete_conversation("conv-1")
+            .expect_err("parent refused");
+        assert!(refused.to_string().contains("child conversation"));
+
+        std::fs::create_dir_all(root.join("presence")).expect("presence");
+        std::fs::write(root.join("presence/conv-9.lock"), "").expect("lock");
+        let locked = Store::at(root)
+            .delete_conversation("conv-9")
+            .expect_err("lock refused");
+        assert!(locked.to_string().contains("close agy first"));
     }
 }

@@ -366,6 +366,76 @@ pub fn handoff_commit(digest: &AgentDigest) -> Result<()> {
     Ok(())
 }
 
+pub fn gc_plan(plan: &crate::gc::Plan) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "GC PLAN (nothing deleted)")?;
+    if plan.candidates.is_empty() {
+        writeln!(out, "\nno sessions to delete")?;
+    } else {
+        let now = Utc::now();
+        let rows: Vec<(&str, String, String, String, &str)> = plan
+            .candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.session.runtime.as_str(),
+                    short_id(&candidate.session.id),
+                    agent_label(&candidate.owners),
+                    age(candidate.session.updated_at, now),
+                    candidate.reason,
+                )
+            })
+            .collect();
+        let runtime_w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0).max(7);
+        let session_w = rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max(7);
+        let agent_w = rows.iter().map(|r| r.2.len()).max().unwrap_or(0).max(5);
+        let age_w = rows.iter().map(|r| r.3.len()).max().unwrap_or(0).max(3);
+
+        writeln!(out)?;
+        writeln!(
+            out,
+            "{:runtime_w$}  {:session_w$}  {:agent_w$}  {:age_w$}  REASON",
+            "RUNTIME", "SESSION", "AGENT", "AGE"
+        )?;
+        for (runtime, session, agent, age, reason) in &rows {
+            writeln!(
+                out,
+                "{:runtime_w$}  {:session_w$}  {:agent_w$}  {:age_w$}  {reason}",
+                runtime, session, agent, age
+            )?;
+        }
+        writeln!(
+            out,
+            "\n{} session(s) would be deleted. Re-run with --apply to delete them.",
+            rows.len()
+        )?;
+    }
+    if plan.skipped_with_children > 0 {
+        writeln!(
+            out,
+            "{} session(s) skipped: they have child sessions (delete the subagents first).",
+            plan.skipped_with_children
+        )?;
+    }
+    Ok(())
+}
+
+pub fn gc_report(report: &crate::gc::Report) -> Result<()> {
+    let mut out = io::stdout().lock();
+    for (runtime, id) in &report.deleted {
+        writeln!(out, "deleted {} {id}", runtime.as_str())?;
+    }
+    for warning in &report.warnings {
+        writeln!(out, "warning: {warning}")?;
+    }
+    writeln!(
+        out,
+        "\n{} session(s) deleted; snapshots stay in the arferry data dir.",
+        report.deleted.len()
+    )?;
+    Ok(())
+}
+
 fn write_events(out: &mut impl Write, events: &[Event]) -> Result<()> {
     for event in events {
         let ts = event
