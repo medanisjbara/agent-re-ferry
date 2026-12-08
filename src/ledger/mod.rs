@@ -491,6 +491,132 @@ impl Store {
         Ok(detail)
     }
 
+    /// Combines N agents into a new one: union of their timelines in source order,
+    /// sources recorded as parents and left untouched.
+    pub fn merge_agents(&self, source_refs: &[String], new_name: &str) -> Result<AgentDetail> {
+        if source_refs.len() < 2 {
+            bail!("merge needs at least two source agents");
+        }
+        let name = validate_name(new_name, "agent")?;
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut sources = Vec::with_capacity(source_refs.len());
+        for source_ref in source_refs {
+            let id = resolve_agent_id(&tx, source_ref)?;
+            if sources.contains(&id) {
+                bail!("duplicate source agent '{source_ref}'");
+            }
+            sources.push(id);
+        }
+        let clash: bool = tx
+            .query_row("select 1 from agents where name = ?1", [name], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if clash {
+            bail!("agent '{name}' already exists");
+        }
+
+        let id = new_id("ag");
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "insert into agents (id, name, persona_id, status, created_at, updated_at)
+             values (?1, ?2, null, 'active', ?3, ?3)",
+            params![id, name, now],
+        )?;
+
+        let mut seen: HashSet<(Runtime, String)> = HashSet::new();
+        let mut seq = 0u32;
+        for source_id in &sources {
+            for hop in load_hops(&tx, source_id)? {
+                if !seen.insert((hop.runtime, hop.session_id.clone())) {
+                    continue;
+                }
+                seq += 1;
+                let workspace = hop
+                    .workspace
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                tx.execute(
+                    "insert into agent_sessions
+                        (agent_id, seq, runtime, session_id, workspace, added_at)
+                     values (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        id,
+                        seq,
+                        hop.runtime.as_str(),
+                        hop.session_id,
+                        workspace,
+                        now
+                    ],
+                )?;
+            }
+        }
+
+        for source_id in &sources {
+            tx.execute(
+                "insert into agent_parents (agent_id, parent_agent_id) values (?1, ?2)",
+                params![id, source_id],
+            )?;
+        }
+
+        for source_id in &sources {
+            copy_cursors(&tx, source_id, &id)?;
+        }
+
+        let detail = load_agent_detail(&tx, &id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    /// Folds `child`'s timeline onto `parent`.
+    ///
+    /// Without `fork`, the parent gains the child's hops and the child agent is
+    /// deleted. With `fork`, the child is kept and gains the parent's hops as ancestors.
+    pub fn rebase_agent(&self, child: &str, parent: &str, fork: bool) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let child_id = resolve_agent_id(&tx, child)?;
+        let parent_id = resolve_agent_id(&tx, parent)?;
+        if child_id == parent_id {
+            bail!("cannot rebase an agent onto itself");
+        }
+
+        let child_hops = load_hops(&tx, &child_id)?;
+        let parent_hops = load_hops(&tx, &parent_id)?;
+
+        // Parent hops first, then the child's new ones; duplicates keep the earliest.
+        let mut combined = Vec::with_capacity(parent_hops.len() + child_hops.len());
+        let mut seen = HashSet::new();
+        for hop in parent_hops.iter().chain(child_hops.iter()) {
+            if seen.insert((hop.runtime, hop.session_id.clone())) {
+                combined.push(hop.clone());
+            }
+        }
+
+        let now = Utc::now();
+        if fork {
+            rewrite_hops(&tx, &child_id, &combined, now)?;
+            tx.execute(
+                "insert or ignore into agent_parents (agent_id, parent_agent_id) values (?1, ?2)",
+                params![child_id, parent_id],
+            )?;
+            copy_cursors(&tx, &parent_id, &child_id)?;
+            prune_cursors(&tx, &child_id)?;
+            let detail = load_agent_detail(&tx, &child_id)?;
+            tx.commit()?;
+            Ok(detail)
+        } else {
+            rewrite_hops(&tx, &parent_id, &combined, now)?;
+            copy_cursors(&tx, &child_id, &parent_id)?;
+            prune_cursors(&tx, &parent_id)?;
+            tx.execute("delete from agents where id = ?1", [&child_id])?;
+            let detail = load_agent_detail(&tx, &parent_id)?;
+            tx.commit()?;
+            Ok(detail)
+        }
+    }
+
     pub fn load_cursors_for_target(
         &self,
         agent_id: &str,
@@ -719,6 +845,45 @@ fn rewrite_hops(
     tx.execute(
         "update agents set updated_at = ?1 where id = ?2",
         params![now.to_rfc3339(), agent_id],
+    )?;
+    Ok(())
+}
+
+/// Copies cursors between agents when both ends of the cursor still exist as hops.
+/// Existing rows win; among copied rows the newest `updated_at` wins.
+fn copy_cursors(tx: &Transaction<'_>, from_agent: &str, to_agent: &str) -> Result<()> {
+    tx.execute(
+        "insert or ignore into agent_cursors
+            (agent_id, target_runtime, target_session_id, source_runtime, source_session_id,
+             last_event_id, last_event_hash, events_seen, updated_at)
+         select ?1, c.target_runtime, c.target_session_id, c.source_runtime, c.source_session_id,
+                c.last_event_id, c.last_event_hash, c.events_seen, c.updated_at
+         from agent_cursors c
+         where c.agent_id = ?2
+           and exists (select 1 from agent_sessions s
+                       where s.agent_id = ?1 and s.runtime = c.target_runtime
+                         and s.session_id = c.target_session_id)
+           and exists (select 1 from agent_sessions s
+                       where s.agent_id = ?1 and s.runtime = c.source_runtime
+                         and s.session_id = c.source_session_id)
+         order by c.updated_at desc",
+        params![to_agent, from_agent],
+    )?;
+    Ok(())
+}
+
+/// Drops cursors whose target or source hop is no longer in the agent's timeline.
+fn prune_cursors(tx: &Transaction<'_>, agent_id: &str) -> Result<()> {
+    tx.execute(
+        "delete from agent_cursors
+         where agent_id = ?1
+           and (not exists (select 1 from agent_sessions s
+                            where s.agent_id = ?1 and s.runtime = target_runtime
+                              and s.session_id = target_session_id)
+             or not exists (select 1 from agent_sessions s
+                            where s.agent_id = ?1 and s.runtime = source_runtime
+                              and s.session_id = source_session_id))",
+        [agent_id],
     )?;
     Ok(())
 }
@@ -1371,5 +1536,108 @@ mod tests {
             "e15"
         );
         assert_eq!(store.dump().unwrap().schema_version, SCHEMA_VERSION);
+    }
+
+    fn agent_with(store: &Store, name: &str, hops: &[(Runtime, &str)]) -> AgentDetail {
+        let resolved: Vec<(Runtime, String, Option<std::path::PathBuf>)> = hops
+            .iter()
+            .map(|(runtime, session)| (*runtime, (*session).to_owned(), None))
+            .collect();
+        store
+            .create_agent(name, None, &resolved)
+            .expect("create agent")
+    }
+
+    #[test]
+    fn merge_agents_unions_timelines_keeps_sources_and_carries_cursors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let a = agent_with(
+            &store,
+            "a",
+            &[(Runtime::OpenCode, "ses_a"), (Runtime::Agy, "agy_1")],
+        );
+        agent_with(
+            &store,
+            "b",
+            &[(Runtime::Agy, "agy_1"), (Runtime::Agy, "agy_2")],
+        );
+
+        store
+            .upsert_cursors(
+                &a.id,
+                "opencode",
+                "ses_a",
+                &[CursorUpdate {
+                    source_runtime: Runtime::Agy,
+                    source_session_id: "agy_1",
+                    last_event_id: "e9",
+                    last_event_hash: "hash",
+                    events_seen: 9,
+                }],
+            )
+            .expect("cursor");
+
+        let merged = store
+            .merge_agents(&["a".to_owned(), "b".to_owned()], "c")
+            .expect("merge");
+
+        assert_eq!(merged.name, "c");
+        assert_eq!(merged.parent_ids.len(), 2);
+        assert_eq!(
+            merged
+                .hops
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ses_a", "agy_1", "agy_2"]
+        );
+        assert!(merged.cursors.iter().any(|c| c.target_session_id == "ses_a"
+            && c.source_session_id == "agy_1"
+            && c.last_event_id == "e9"));
+        // Sources are untouched.
+        assert!(store.show_agent("a").is_ok());
+        assert!(store.show_agent("b").is_ok());
+        // A duplicate source is rejected.
+        assert!(
+            store
+                .merge_agents(&["a".to_owned(), "a".to_owned()], "d")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rebase_absorbs_into_parent_or_forks_the_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::at(dir.path());
+        let parent = agent_with(&store, "parent", &[(Runtime::OpenCode, "ses_p")]);
+        agent_with(&store, "child", &[(Runtime::Agy, "agy_c")]);
+
+        let forked = store.rebase_agent("child", "parent", true).expect("fork");
+        assert_eq!(forked.name, "child");
+        assert_eq!(
+            forked
+                .hops
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ses_p", "agy_c"]
+        );
+        assert_eq!(forked.parent_ids, vec![parent.id.clone()]);
+        assert!(store.show_agent("parent").is_ok());
+
+        let absorbed = store
+            .rebase_agent("child", "parent", false)
+            .expect("absorb");
+        assert_eq!(absorbed.name, "parent");
+        assert!(store.show_agent("child").is_err());
+        assert_eq!(
+            absorbed
+                .hops
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ses_p", "agy_c"]
+        );
     }
 }

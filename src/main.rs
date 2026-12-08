@@ -169,6 +169,35 @@ enum AgentCommand {
     },
     /// Move continuity across an agent's session timeline: inspect, brief, commit.
     Handoff(HandoffArgs),
+    /// Combine agents into a new one (sources survive).
+    Merge {
+        /// Source agents (2 or more): names, ids, or unique id prefixes.
+        #[arg(required = true, num_args = 2..)]
+        sources: Vec<String>,
+        /// Name for the new agent.
+        #[arg(long)]
+        name: String,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fold one agent's timeline onto another (absorb by default, --fork keeps both).
+    Rebase {
+        /// Agent whose timeline is folded in.
+        child: String,
+        /// Agent that becomes the parent.
+        #[arg(long)]
+        onto: String,
+        /// Keep both: prepend the parent's hops to the child instead of absorbing it.
+        #[arg(long)]
+        fork: bool,
+        /// Do not ask for confirmation when absorbing.
+        #[arg(long)]
+        yes: bool,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -515,6 +544,42 @@ fn run_agent(command: AgentCommand) -> Result<()> {
             render_agent_detail(&detail, json)
         }
         AgentCommand::Handoff(args) => run_handoff(&store, args),
+        AgentCommand::Merge {
+            sources,
+            name,
+            json,
+        } => {
+            let detail = store.merge_agents(&sources, &name)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Rebase {
+            child,
+            onto,
+            fork,
+            yes,
+            json,
+        } => {
+            if !fork && !yes {
+                confirm(&format!(
+                    "absorb '{child}' into '{onto}' and delete agent '{child}'? (Y/N) "
+                ))?;
+            }
+            let detail = store.rebase_agent(&child, &onto, fork)?;
+            render_agent_detail(&detail, json)
+        }
+    }
+}
+
+/// Asks a yes/no question with no preselected answer; anything but yes aborts.
+fn confirm(prompt: &str) -> Result<()> {
+    use std::io::Write as _;
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Ok(()),
+        _ => bail!("aborted"),
     }
 }
 
@@ -1591,6 +1656,42 @@ mod tests {
                     json: true,
                 }
             } if id == "ses_daed8e46"
+        ));
+    }
+
+    #[test]
+    fn merge_and_rebase_parse() {
+        let merge = Cli::try_parse_from(["arferry", "agent", "merge", "a", "b", "--name", "c"])
+            .expect("merge");
+        assert!(matches!(
+            merge.command,
+            Command::Agent {
+                command: AgentCommand::Merge {
+                    ref sources,
+                    ref name,
+                    json: false,
+                }
+            } if sources == &["a".to_owned(), "b".to_owned()] && name == "c"
+        ));
+        assert!(
+            Cli::try_parse_from(["arferry", "agent", "merge", "a", "--name", "c"]).is_err(),
+            "merge needs two sources"
+        );
+
+        let rebase =
+            Cli::try_parse_from(["arferry", "agent", "rebase", "new", "--onto", "x", "--fork"])
+                .expect("rebase");
+        assert!(matches!(
+            rebase.command,
+            Command::Agent {
+                command: AgentCommand::Rebase {
+                    ref child,
+                    ref onto,
+                    fork: true,
+                    yes: false,
+                    json: false,
+                }
+            } if child == "new" && onto == "x"
         ));
     }
 
