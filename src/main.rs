@@ -295,6 +295,12 @@ enum SessionCommand {
         /// Only include sessions for this workspace directory.
         #[arg(short, long)]
         workspace: Option<PathBuf>,
+        /// Only include sessions that no agent owns.
+        #[arg(short = 'u', long)]
+        unlinked: bool,
+        /// Only include sessions owned by this agent (name).
+        #[arg(long, conflicts_with = "unlinked")]
+        agent: Option<String>,
         /// Print full session IDs only, one per line.
         #[arg(short, long, conflicts_with = "json")]
         quiet: bool,
@@ -874,6 +880,8 @@ fn run_session(command: SessionCommand) -> Result<()> {
             all,
             limit,
             workspace,
+            unlinked,
+            agent,
             quiet,
             json,
         } => {
@@ -883,6 +891,18 @@ fn run_session(command: SessionCommand) -> Result<()> {
             }
             if runtime.is_none() || matches!(runtime, Some(RuntimeArg::OpenCode)) {
                 sessions.extend(adapters::opencode::Store::from_env()?.list()?);
+            }
+            let owners = ledger::Store::from_env()?.session_owners()?;
+            for session in &mut sessions {
+                if let Some(names) = owners.get(&(session.runtime, session.id.clone())) {
+                    session.owners = names.clone();
+                }
+            }
+            if unlinked {
+                sessions.retain(|session| session.owners.is_empty());
+            }
+            if let Some(name) = agent.as_deref() {
+                sessions.retain(|session| session.owners.iter().any(|owner| owner == name));
             }
             sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
             let filtered = filter_sessions(sessions, all, limit, workspace.as_deref());
@@ -1216,6 +1236,8 @@ mod tests {
                     all: false,
                     limit: None,
                     workspace: None,
+                    unlinked: false,
+                    agent: None,
                     quiet: false,
                     json: false,
                 }
@@ -1244,6 +1266,8 @@ mod tests {
                     all: true,
                     limit: Some(5),
                     workspace: Some(_),
+                    unlinked: false,
+                    agent: None,
                     quiet: true,
                     json: false,
                 }
@@ -1259,6 +1283,38 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::InvalidValue);
     }
 
+    #[test]
+    fn session_ls_unlinked_and_agent_filters_parse() {
+        let unlinked = Cli::try_parse_from(["arferry", "session", "ls", "-u"]).expect("parse");
+        assert!(matches!(
+            unlinked.command,
+            Command::Session {
+                command: SessionCommand::Ls {
+                    unlinked: true,
+                    agent: None,
+                    ..
+                }
+            }
+        ));
+
+        let by_agent = Cli::try_parse_from(["arferry", "session", "ls", "--agent", "ferry-dev"])
+            .expect("parse");
+        assert!(matches!(
+            by_agent.command,
+            Command::Session {
+                command: SessionCommand::Ls {
+                    unlinked: false,
+                    agent: Some(_),
+                    ..
+                }
+            }
+        ));
+
+        let conflict =
+            Cli::try_parse_from(["arferry", "session", "ls", "-u", "--agent", "x"]).unwrap_err();
+        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
+    }
+
     fn fake_session(id: &str, parent: Option<&str>, ws: &str) -> Session {
         Session {
             runtime: Runtime::Agy,
@@ -1272,6 +1328,7 @@ mod tests {
             depth: u32::from(parent.is_some()),
             status: String::new(),
             last_for_workspace: false,
+            owners: Vec::new(),
         }
     }
 

@@ -47,6 +47,9 @@ pub struct Session {
     pub status: String,
     /// The workspace's most recent conversation: what `agy -c` would resume.
     pub last_for_workspace: bool,
+    /// Names of the ledger agents that own this session (empty when unlinked).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<String>,
 }
 
 impl Session {

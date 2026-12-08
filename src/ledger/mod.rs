@@ -247,6 +247,36 @@ impl Store {
         Ok(detail)
     }
 
+    /// Maps native `(runtime, session)` hops to the names of the agents that own them.
+    pub fn session_owners(&self) -> Result<HashMap<(Runtime, String), Vec<String>>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(HashMap::new());
+        };
+        let mut stmt = conn.prepare(
+            "select s.runtime, s.session_id, a.name
+             from agent_sessions s join agents a on a.id = s.agent_id
+             order by a.name asc, s.seq asc",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut owners: HashMap<(Runtime, String), Vec<String>> = HashMap::new();
+        for (runtime, session_id, agent_name) in rows {
+            owners
+                .entry((Runtime::parse(&runtime)?, session_id))
+                .or_default()
+                .push(agent_name);
+        }
+        Ok(owners)
+    }
+
     pub fn list_agents(&self, status: Option<AgentStatus>) -> Result<Vec<AgentSummary>> {
         let Some(conn) = self.open_existing()? else {
             return Ok(Vec::new());

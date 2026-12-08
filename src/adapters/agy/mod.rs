@@ -148,6 +148,7 @@ impl RawRow {
             id: self.id,
             parent,
             last_for_workspace,
+            owners: Vec::new(),
         }
     }
 }

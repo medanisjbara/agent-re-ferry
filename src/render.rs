@@ -414,6 +414,7 @@ pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
             age: age(session.updated_at, now),
             steps: session.steps.to_string(),
             id: format!("{}{}", indent(*depth, &session.id), last_marker(session)),
+            agent: agent_label(&session.owners),
             workspace: truncate(
                 &short_workspace(session.workspace.as_deref()),
                 MAX_WORKSPACE,
@@ -431,18 +432,19 @@ pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
     let age_width = width(&rows, |row| &row.age).max("AGE".len());
     let steps_width = width(&rows, |row| &row.steps).max("STEPS".len());
     let id_width = width(&rows, |row| &row.id).max("ID".len());
+    let agent_width = width(&rows, |row| &row.agent).max("AGENT".len());
     let workspace_width = width(&rows, |row| &row.workspace).max("WORKSPACE".len());
 
     writeln!(
         out,
-        "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:workspace_width$}  TITLE",
-        "RUNTIME", "AGE", "STEPS", "ID", "WORKSPACE"
+        "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:agent_width$}  {:workspace_width$}  TITLE",
+        "RUNTIME", "AGE", "STEPS", "ID", "AGENT", "WORKSPACE"
     )?;
     for row in &rows {
         writeln!(
             out,
-            "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:workspace_width$}  {}",
-            row.runtime, row.age, row.steps, row.id, row.workspace, row.title
+            "{:runtime_width$}  {:age_width$}  {:>steps_width$}  {:id_width$}  {:agent_width$}  {:workspace_width$}  {}",
+            row.runtime, row.age, row.steps, row.id, row.agent, row.workspace, row.title
         )?;
     }
 
@@ -747,6 +749,7 @@ struct Row {
     age: String,
     steps: String,
     id: String,
+    agent: String,
     workspace: String,
     title: String,
 }
@@ -800,6 +803,15 @@ fn short_id(id: &str) -> String {
 
 fn last_marker(session: &Session) -> &'static str {
     if session.last_for_workspace { "*" } else { "" }
+}
+
+/// First owning agent plus a `+N` when a session belongs to several.
+fn agent_label(owners: &[String]) -> String {
+    match owners {
+        [] => "-".to_owned(),
+        [one] => truncate(one, 20),
+        [first, ..] => format!("{}+{}", truncate(first, 18), owners.len() - 1),
+    }
 }
 
 fn age(updated: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
@@ -864,7 +876,18 @@ mod tests {
             depth: u32::from(parent.is_some()),
             status: String::new(),
             last_for_workspace: last,
+            owners: Vec::new(),
         }
+    }
+
+    #[test]
+    fn agent_labels_show_the_first_owner_and_a_count() {
+        assert_eq!(agent_label(&[]), "-");
+        assert_eq!(agent_label(&["ferry".to_owned()]), "ferry");
+        assert_eq!(
+            agent_label(&["ferry".to_owned(), "kobo".to_owned(), "infinity".to_owned()]),
+            "ferry+2"
+        );
     }
 
     #[test]
