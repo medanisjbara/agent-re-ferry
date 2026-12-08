@@ -21,7 +21,7 @@ pub fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<()> {
     Ok(())
 }
 
-pub fn digest_text(digest: &Digest) -> Result<()> {
+pub fn digest_text(digest: &Digest, filtered: bool) -> Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
@@ -51,7 +51,47 @@ pub fn digest_text(digest: &Digest) -> Result<()> {
         stats.tool_outputs_truncated,
     )?;
     writeln!(out, "{}", "-".repeat(80))?;
+    if filtered {
+        writeln!(
+            out,
+            "(filtered view: {} event(s) shown; reduction stats cover the whole session)",
+            digest.events.len()
+        )?;
+        writeln!(out, "{}", "-".repeat(80))?;
+    }
     write_events(&mut out, &digest.events)
+}
+
+pub fn digest_stat_text(summary: &crate::transcript::DigestSummary) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "session: {} ({})",
+        summary.session_id,
+        summary.runtime.as_str()
+    )?;
+    if let Some(title) = &summary.title {
+        writeln!(out, "title:   {title}")?;
+    }
+    writeln!(out, "events:  {}", summary.events)?;
+    writeln!(
+        out,
+        "  user {} · assistant {} · tool {} ({} failed) · errors {} · compaction {} · other {}",
+        summary.user,
+        summary.assistant,
+        summary.tool_calls,
+        summary.failed_tools,
+        summary.errors,
+        summary.compactions,
+        summary.other
+    )?;
+    writeln!(out, "files:   {}", summary.files)?;
+    writeln!(
+        out,
+        "size:    ~{} of reduced text",
+        human_bytes(summary.reduced_bytes)
+    )?;
+    Ok(())
 }
 
 pub fn agent_digest_text(digest: &AgentDigest, marked_seen: bool) -> Result<()> {
