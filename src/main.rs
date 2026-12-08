@@ -1,6 +1,7 @@
 //! arferry — move an agent's continuity across runtimes.
 
 mod adapters;
+mod artifact;
 mod gc;
 mod handoff;
 mod ledger;
@@ -273,6 +274,17 @@ enum HandoffCommand {
     },
     /// Accept the current state: advance cursors to the end of each hop.
     Commit,
+    /// List committed handoffs for this agent.
+    Log {
+        /// Emit JSON on stdout instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a stored handoff artifact by id or prefix.
+    Show {
+        /// Artifact id or unique prefix (see 'log').
+        artifact: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -768,6 +780,8 @@ fn run_handoff(store: &ledger::Store, args: HandoffArgs) -> Result<()> {
             max_tool_output,
         ),
         HandoffCommand::Commit => run_handoff_commit(store, agent),
+        HandoffCommand::Log { json } => run_handoff_log(store, agent, json),
+        HandoffCommand::Show { artifact } => run_handoff_show(store, agent, &artifact),
     }
 }
 
@@ -853,7 +867,7 @@ fn run_handoff_brief(
     max_tool_output: usize,
 ) -> Result<()> {
     let (detail, delta) = load_delta(store, agent, since, max_tool_output)?;
-    let markdown = handoff::render(&handoff::Context {
+    let rendered = handoff::render(&handoff::Context {
         detail: &detail,
         digest: &delta.digest,
         generated_at: chrono::Utc::now(),
@@ -861,16 +875,44 @@ fn run_handoff_brief(
     });
     match out {
         Some(path) => {
-            std::fs::write(path, &markdown)
+            std::fs::write(path, &rendered.markdown)
                 .map_err(|err| anyhow::anyhow!("writing {}: {err}", path.display()))?;
             eprintln!(
-                "wrote handoff to {} ({} bytes)",
+                "wrote handoff {} to {} ({} bytes)",
+                rendered.artifact_id,
                 path.display(),
-                markdown.len()
+                rendered.markdown.len()
             );
         }
-        None => print!("{markdown}"),
+        None => print!("{}", rendered.markdown),
     }
+    Ok(())
+}
+
+fn run_handoff_log(store: &ledger::Store, agent: &str, json: bool) -> Result<()> {
+    let detail = store.show_agent(agent)?;
+    let deliveries = store.list_deliveries(Some(&detail.id))?;
+    if json {
+        render::json(&deliveries)
+    } else {
+        render::handoff_log(&detail, &deliveries)
+    }
+}
+
+fn run_handoff_show(store: &ledger::Store, agent: &str, artifact_ref: &str) -> Result<()> {
+    let detail = store.show_agent(agent)?;
+    let delivery = store
+        .find_delivery(Some(&detail.id), artifact_ref)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no handoff artifact matching '{artifact_ref}' for agent '{}'",
+                detail.name
+            )
+        })?;
+    print!(
+        "{}",
+        artifact::Store::from_env()?.read(&delivery.markdown_file)?
+    );
     Ok(())
 }
 
@@ -916,7 +958,40 @@ fn run_handoff_commit(store: &ledger::Store, agent: &str) -> Result<()> {
     }
     mark_watermarks(store, &delta.digest, &delta.watermarks)?;
     snapshot_hops(&delta.digest)?;
-    render::handoff_commit(&delta.digest)
+
+    // Every accepted handoff leaves an artifact behind: what was delivered, when.
+    let detail = store.show_agent(agent)?;
+    let rendered = handoff::render(&handoff::Context {
+        detail: &detail,
+        digest: &delta.digest,
+        generated_at: chrono::Utc::now(),
+        max_tool_output: transcript::ReduceOptions::default().max_tool_output_chars,
+    });
+    let markdown_file =
+        artifact::Store::from_env()?.write(&rendered.artifact_id, &rendered.markdown)?;
+    let hops: Vec<model::DeliveryHop> = delta
+        .digest
+        .hops
+        .iter()
+        .map(|hop| model::DeliveryHop {
+            source_runtime: hop.digest.runtime,
+            source_session_id: hop.digest.session_id.clone(),
+            skipped_events: hop.skipped_events,
+            delivered_events: hop.digest.events.len(),
+            total_events: hop.total_events,
+            cursor_reset: hop.cursor_reset,
+        })
+        .collect();
+    store.record_delivery(
+        &detail.id,
+        &delta.digest.target_runtime,
+        &delta.digest.target_session_id,
+        &hops,
+        delta.digest.total_unseen_events,
+        &rendered.artifact_id,
+        &markdown_file,
+    )?;
+    render::handoff_commit(&delta.digest, &rendered.artifact_id)
 }
 
 fn load_delta(
@@ -1800,6 +1875,37 @@ mod tests {
                     json: true,
                 }
             } if id == "ses_daed8e46"
+        ));
+    }
+
+    #[test]
+    fn handoff_log_and_show_parse() {
+        let log = Cli::try_parse_from([
+            "arferry", "agent", "handoff", "-C", "ferry", "log", "--json",
+        ])
+        .expect("log");
+        assert!(matches!(
+            log.command,
+            Command::Agent {
+                command: AgentCommand::Handoff(HandoffArgs {
+                    command: HandoffCommand::Log { json: true },
+                    ..
+                })
+            }
+        ));
+
+        let show = Cli::try_parse_from([
+            "arferry", "agent", "handoff", "-C", "ferry", "show", "hf_0123",
+        ])
+        .expect("show");
+        assert!(matches!(
+            show.command,
+            Command::Agent {
+                command: AgentCommand::Handoff(HandoffArgs {
+                    command: HandoffCommand::Show { ref artifact },
+                    ..
+                })
+            } if artifact == "hf_0123"
         ));
     }
 
