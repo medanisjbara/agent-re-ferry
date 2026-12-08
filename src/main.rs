@@ -1,16 +1,18 @@
 //! arferry — move an agent's continuity across runtimes.
 
 mod adapters;
+mod ledger;
 mod model;
+mod paths;
 mod render;
 mod transcript;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
-use model::{Runtime, Session, Source};
+use anyhow::{Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use model::{AgentStatus, Runtime, Session, Source, resolve_in_source};
 
 #[derive(Debug, Parser)]
 #[command(name = "arferry", version, about, arg_required_else_help = true)]
@@ -21,11 +23,204 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List agents in the ledger (shortcut for `arferry agent ls`).
+    Ls(AgentListArgs),
+    /// Manage continuity agents and their ordered session timelines.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+    /// Manage reusable persona templates.
+    Persona {
+        #[command(subcommand)]
+        command: PersonaCommand,
+    },
     /// Inspect native runtime sessions.
-    #[command(alias = "sessions")]
     Session {
         #[command(subcommand)]
         command: SessionCommand,
+    },
+    /// Debugging and ledger inspection utilities.
+    Debug {
+        #[command(subcommand)]
+        command: DebugCommand,
+    },
+}
+
+#[derive(Debug, Args)]
+struct AgentListArgs {
+    /// Only include agents with this status.
+    #[arg(long, value_enum)]
+    status: Option<AgentStatus>,
+    /// Print full agent IDs only, one per line.
+    #[arg(short, long, conflicts_with = "json")]
+    quiet: bool,
+    /// Emit JSON on stdout instead of a table.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommand {
+    /// List agents in the ledger.
+    Ls(AgentListArgs),
+    /// Inspect an agent, its persona, and its session timeline.
+    Show {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new agent (with an optional persona and initial session hops).
+    Create {
+        /// Unique agent name.
+        name: String,
+        /// Optional persona name or id to attach.
+        #[arg(long)]
+        persona: Option<String>,
+        /// Native session id or prefix to attach in order (repeatable).
+        #[arg(long = "session")]
+        sessions: Vec<String>,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach a native session to an agent's timeline (or move it with --at).
+    Attach {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// Native session id or unique prefix.
+        session: String,
+        /// Runtime owning the session (inferred from id format when omitted).
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
+        /// 1-based position in the timeline (appends when omitted).
+        #[arg(long)]
+        at: Option<usize>,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detach a session from an agent's timeline.
+    Detach {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// Session id or unique prefix among attached hops.
+        session: String,
+        /// Restrict matching to this runtime.
+        #[arg(long, value_enum)]
+        runtime: Option<RuntimeArg>,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rearrange an agent's attached session hops into a new order.
+    Reorder {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// All attached session ids (or unique prefixes) in the desired order.
+        #[arg(required = true)]
+        sessions: Vec<String>,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Attach or clear the persona on an existing agent.
+    SetPersona {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// Persona name or id to attach.
+        persona: Option<String>,
+        /// Remove any attached persona.
+        #[arg(long, conflicts_with = "persona")]
+        clear: bool,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an agent.
+    Rename {
+        /// Current agent name, id, or unique id prefix.
+        agent: String,
+        /// New unique agent name.
+        new_name: String,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an agent's status (`active`, `parked`, or `archived`).
+    Status {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// New status.
+        #[arg(value_enum)]
+        status: AgentStatus,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PersonaCommand {
+    /// List personas in the ledger.
+    Ls {
+        /// Print full persona IDs only, one per line.
+        #[arg(short, long, conflicts_with = "json")]
+        quiet: bool,
+        /// Emit JSON on stdout instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect a persona and the agents using it.
+    Show {
+        /// Persona name, id, or unique id prefix.
+        persona: String,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a reusable persona record.
+    Create {
+        /// Unique persona name.
+        name: String,
+        /// Short notes describing the persona.
+        #[arg(long, default_value = "")]
+        notes: String,
+        /// Optional path to standing instructions or prompt file.
+        #[arg(long)]
+        prompt: Option<PathBuf>,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update an existing persona's notes or prompt path.
+    Update {
+        /// Persona name, id, or unique id prefix.
+        persona: String,
+        /// Replace notes.
+        #[arg(long)]
+        notes: Option<String>,
+        /// Replace prompt file path.
+        #[arg(long, conflicts_with = "clear_prompt")]
+        prompt: Option<PathBuf>,
+        /// Remove prompt file path.
+        #[arg(long)]
+        clear_prompt: bool,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a persona.
+    Rename {
+        /// Current persona name, id, or unique id prefix.
+        persona: String,
+        /// New unique persona name.
+        new_name: String,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -68,6 +263,12 @@ enum SessionCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum DebugCommand {
+    /// Dump the entire global ledger as JSON.
+    Dump,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum RuntimeArg {
     Agy,
@@ -75,20 +276,215 @@ enum RuntimeArg {
     OpenCode,
 }
 
+impl From<RuntimeArg> for Runtime {
+    fn from(arg: RuntimeArg) -> Self {
+        match arg {
+            RuntimeArg::Agy => Self::Agy,
+            RuntimeArg::OpenCode => Self::OpenCode,
+        }
+    }
+}
+
 fn main() -> Result<()> {
     restore_sigpipe();
 
     match Cli::parse().command {
-        Command::Session {
-            command:
-                SessionCommand::Ls {
-                    runtime,
-                    all,
-                    limit,
-                    workspace,
-                    quiet,
-                    json,
-                },
+        Command::Ls(args)
+        | Command::Agent {
+            command: AgentCommand::Ls(args),
+        } => {
+            let agents = ledger::Store::from_env()?.list_agents(args.status)?;
+            if args.json {
+                render::json(&agents)
+            } else if args.quiet {
+                render::agent_ids(&agents)
+            } else {
+                render::agents_table(&agents)
+            }
+        }
+        Command::Agent { command } => run_agent(command),
+        Command::Persona { command } => run_persona(command),
+        Command::Session { command } => run_session(command),
+        Command::Debug {
+            command: DebugCommand::Dump,
+        } => {
+            let dump = ledger::Store::from_env()?.dump()?;
+            render::json(&dump)
+        }
+    }
+}
+
+fn run_agent(command: AgentCommand) -> Result<()> {
+    let store = ledger::Store::from_env()?;
+    match command {
+        AgentCommand::Ls(_) => unreachable!("handled in main"),
+        AgentCommand::Show { agent, json } => {
+            let detail = store.show_agent(&agent)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Create {
+            name,
+            persona,
+            sessions,
+            json,
+        } => {
+            let mut resolved = Vec::with_capacity(sessions.len());
+            for id_ref in &sessions {
+                let session = resolve_native_session(None, id_ref)?;
+                resolved.push((session.runtime, session.id, session.workspace));
+            }
+            let detail = store.create_agent(&name, persona.as_deref(), &resolved)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Attach {
+            agent,
+            session,
+            runtime,
+            at,
+            json,
+        } => {
+            let native = resolve_native_session(runtime, &session)?;
+            let detail = store.attach_session(
+                &agent,
+                native.runtime,
+                &native.id,
+                native.workspace.as_deref(),
+                at,
+            )?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Detach {
+            agent,
+            session,
+            runtime,
+            json,
+        } => {
+            let detail = store.detach_session(&agent, runtime.map(Into::into), &session)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Reorder {
+            agent,
+            sessions,
+            json,
+        } => {
+            let detail = store.reorder_sessions(&agent, &sessions)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::SetPersona {
+            agent,
+            persona,
+            clear,
+            json,
+        } => {
+            let target = if clear {
+                None
+            } else if persona.is_some() {
+                persona.as_deref()
+            } else {
+                bail!("pass a <persona> name/id or --clear");
+            };
+            let detail = store.set_agent_persona(&agent, target)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Rename {
+            agent,
+            new_name,
+            json,
+        } => {
+            let detail = store.rename_agent(&agent, &new_name)?;
+            render_agent_detail(&detail, json)
+        }
+        AgentCommand::Status {
+            agent,
+            status,
+            json,
+        } => {
+            let detail = store.set_agent_status(&agent, status)?;
+            render_agent_detail(&detail, json)
+        }
+    }
+}
+
+fn run_persona(command: PersonaCommand) -> Result<()> {
+    let store = ledger::Store::from_env()?;
+    match command {
+        PersonaCommand::Ls { quiet, json } => {
+            let personas = store.list_personas()?;
+            if json {
+                render::json(&personas)
+            } else if quiet {
+                render::persona_ids(&personas)
+            } else {
+                render::personas_table(&personas)
+            }
+        }
+        PersonaCommand::Show { persona, json } => {
+            let detail = store.show_persona(&persona)?;
+            if json {
+                render::json(&detail)
+            } else {
+                render::persona_show(&detail)
+            }
+        }
+        PersonaCommand::Create {
+            name,
+            notes,
+            prompt,
+            json,
+        } => {
+            let persona = store.create_persona(&name, &notes, prompt.as_deref())?;
+            if json {
+                render::json(&persona)
+            } else {
+                let detail = store.show_persona(&persona.id)?;
+                render::persona_show(&detail)
+            }
+        }
+        PersonaCommand::Update {
+            persona,
+            notes,
+            prompt,
+            clear_prompt,
+            json,
+        } => {
+            let updated = store.update_persona(
+                &persona,
+                notes.as_deref(),
+                prompt.as_deref(),
+                clear_prompt,
+            )?;
+            if json {
+                render::json(&updated)
+            } else {
+                let detail = store.show_persona(&updated.id)?;
+                render::persona_show(&detail)
+            }
+        }
+        PersonaCommand::Rename {
+            persona,
+            new_name,
+            json,
+        } => {
+            let renamed = store.rename_persona(&persona, &new_name)?;
+            if json {
+                render::json(&renamed)
+            } else {
+                let detail = store.show_persona(&renamed.id)?;
+                render::persona_show(&detail)
+            }
+        }
+    }
+}
+
+fn run_session(command: SessionCommand) -> Result<()> {
+    match command {
+        SessionCommand::Ls {
+            runtime,
+            all,
+            limit,
+            workspace,
+            quiet,
+            json,
         } => {
             let mut sessions = Vec::new();
             if runtime.is_none() || matches!(runtime, Some(RuntimeArg::Agy)) {
@@ -107,21 +503,13 @@ fn main() -> Result<()> {
                 render::table(&filtered.sessions, filtered.hidden_subagents)
             }
         }
-        Command::Session {
-            command:
-                SessionCommand::Digest {
-                    id,
-                    runtime,
-                    max_tool_output,
-                    json,
-                },
+        SessionCommand::Digest {
+            id,
+            runtime,
+            max_tool_output,
+            json,
         } => {
-            let target = match runtime {
-                Some(explicit) => explicit,
-                None if id.starts_with("ses_") => RuntimeArg::OpenCode,
-                None => RuntimeArg::Agy,
-            };
-
+            let target = infer_runtime(runtime, &id);
             let options = transcript::ReduceOptions {
                 max_tool_output_chars: max_tool_output,
                 ..Default::default()
@@ -138,6 +526,35 @@ fn main() -> Result<()> {
             } else {
                 render::digest_text(&digest)
             }
+        }
+    }
+}
+
+fn render_agent_detail(detail: &model::AgentDetail, json: bool) -> Result<()> {
+    if json {
+        render::json(detail)
+    } else {
+        render::agent_show(detail)
+    }
+}
+
+fn infer_runtime(runtime: Option<RuntimeArg>, id: &str) -> RuntimeArg {
+    match runtime {
+        Some(explicit) => explicit,
+        None if id.starts_with("ses_") => RuntimeArg::OpenCode,
+        None => RuntimeArg::Agy,
+    }
+}
+
+fn resolve_native_session(runtime: Option<RuntimeArg>, id_or_prefix: &str) -> Result<Session> {
+    match infer_runtime(runtime, id_or_prefix) {
+        RuntimeArg::OpenCode => {
+            let store = adapters::opencode::Store::from_env()?;
+            resolve_in_source(&store, id_or_prefix)
+        }
+        RuntimeArg::Agy => {
+            let store = adapters::agy::Store::from_env()?;
+            resolve_in_source(&store, id_or_prefix)
         }
     }
 }
@@ -269,6 +686,96 @@ mod tests {
     }
 
     #[test]
+    fn singular_only_subcommands_reject_plurals() {
+        for plural in ["agents", "personas", "sessions"] {
+            let err = Cli::try_parse_from(["arferry", plural, "ls"]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+        }
+    }
+
+    #[test]
+    fn top_level_ls_targets_agents() {
+        let cli =
+            Cli::try_parse_from(["arferry", "ls", "--status", "parked", "--json"]).expect("parse");
+        assert!(matches!(
+            cli.command,
+            Command::Ls(AgentListArgs {
+                status: Some(AgentStatus::Parked),
+                quiet: false,
+                json: true,
+            })
+        ));
+    }
+
+    #[test]
+    fn agent_and_persona_commands_parse() {
+        let create = Cli::try_parse_from([
+            "arferry",
+            "agent",
+            "create",
+            "kobo",
+            "--persona",
+            "kobo-template",
+            "--session",
+            "ses_daed8e46",
+            "--session",
+            "34b48908",
+        ])
+        .expect("parse agent create");
+        assert!(matches!(
+            create.command,
+            Command::Agent {
+                command: AgentCommand::Create {
+                    name,
+                    persona: Some(_),
+                    sessions,
+                    json: false,
+                }
+            } if name == "kobo" && sessions.len() == 2
+        ));
+
+        let reorder = Cli::try_parse_from([
+            "arferry",
+            "agent",
+            "reorder",
+            "kobo",
+            "34b48908",
+            "ses_daed8e46",
+        ])
+        .expect("parse reorder");
+        assert!(matches!(
+            reorder.command,
+            Command::Agent {
+                command: AgentCommand::Reorder { sessions, .. }
+            } if sessions.len() == 2
+        ));
+
+        let persona = Cli::try_parse_from([
+            "arferry",
+            "persona",
+            "create",
+            "kobo",
+            "--notes",
+            "Maintains kobo",
+        ])
+        .expect("parse persona create");
+        assert!(matches!(
+            persona.command,
+            Command::Persona {
+                command: PersonaCommand::Create { .. }
+            }
+        ));
+
+        let dump = Cli::try_parse_from(["arferry", "debug", "dump"]).expect("parse dump");
+        assert!(matches!(
+            dump.command,
+            Command::Debug {
+                command: DebugCommand::Dump
+            }
+        ));
+    }
+
+    #[test]
     fn session_without_subcommand_shows_help() {
         let err = Cli::try_parse_from(["arferry", "session"]).unwrap_err();
         assert_eq!(
@@ -319,19 +826,6 @@ mod tests {
                     workspace: Some(_),
                     quiet: true,
                     json: false,
-                }
-            }
-        ));
-
-        let alias_cli =
-            Cli::try_parse_from(["arferry", "sessions", "ls", "--json"]).expect("alias parse");
-        assert!(matches!(
-            alias_cli.command,
-            Command::Session {
-                command: SessionCommand::Ls {
-                    runtime: None,
-                    json: true,
-                    ..
                 }
             }
         ));
