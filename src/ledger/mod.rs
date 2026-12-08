@@ -14,11 +14,21 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::model::{
-    AgentDetail, AgentHop, AgentStatus, AgentSummary, LedgerDump, Persona, PersonaDetail, Runtime,
+    AgentDetail, AgentHop, AgentStatus, AgentSummary, CursorRecord, LedgerDump, Persona,
+    PersonaDetail, Runtime,
 };
 
 pub const HOME_ENV: &str = "ARFERRY_HOME";
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone)]
+pub struct CursorUpdate<'a> {
+    pub source_runtime: Runtime,
+    pub source_session_id: &'a str,
+    pub last_event_id: &'a str,
+    pub last_event_hash: &'a str,
+    pub events_seen: usize,
+}
 
 #[derive(Debug)]
 pub struct Store {
@@ -58,7 +68,7 @@ impl Store {
             Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
         configure_conn(&conn)?;
         let version: u32 = conn.query_row("pragma user_version", [], |row| row.get(0))?;
-        if version == 0 {
+        if version < SCHEMA_VERSION {
             migrate(&mut conn)?;
         } else if version > SCHEMA_VERSION {
             bail!(
@@ -317,7 +327,12 @@ impl Store {
         let agent_id = resolve_agent_id(&tx, agent)?;
         let mut hops = load_hops(&tx, &agent_id)?;
         let idx = resolve_hop_index(&hops, runtime_filter, session_ref)?;
-        hops.remove(idx);
+        let removed = hops.remove(idx);
+        tx.execute(
+            "delete from agent_cursors
+             where agent_id = ?1 and source_runtime = ?2 and source_session_id = ?3",
+            params![agent_id, removed.runtime.as_str(), removed.session_id],
+        )?;
         rewrite_hops(&tx, &agent_id, &hops, Utc::now())?;
         let detail = load_agent_detail(&tx, &agent_id)?;
         tx.commit()?;
@@ -416,12 +431,89 @@ impl Store {
         Ok(detail)
     }
 
+    pub fn load_cursors_for_target(
+        &self,
+        agent_id: &str,
+        target_runtime: &str,
+        target_session_id: &str,
+    ) -> Result<HashMap<(Runtime, String), CursorRecord>> {
+        let Some(conn) = self.open_existing()? else {
+            return Ok(HashMap::new());
+        };
+        let mut stmt = conn.prepare(
+            "select agent_id, target_runtime, target_session_id,
+                    source_runtime, source_session_id,
+                    last_event_id, last_event_hash, events_seen, updated_at
+             from agent_cursors
+             where agent_id = ?1 and target_runtime = ?2 and target_session_id = ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![agent_id, target_runtime, target_session_id],
+                row_to_cursor,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut map = HashMap::with_capacity(rows.len());
+        for record in rows {
+            map.insert(
+                (record.source_runtime, record.source_session_id.clone()),
+                record,
+            );
+        }
+        Ok(map)
+    }
+
+    pub fn upsert_cursors(
+        &self,
+        agent_id: &str,
+        target_runtime: &str,
+        target_session_id: &str,
+        updates: &[CursorUpdate<'_>],
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        for upd in updates {
+            tx.execute(
+                "insert into agent_cursors (
+                     agent_id, target_runtime, target_session_id,
+                     source_runtime, source_session_id,
+                     last_event_id, last_event_hash, events_seen, updated_at
+                 ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 on conflict (agent_id, target_runtime, target_session_id, source_runtime, source_session_id)
+                 do update set
+                     last_event_id = excluded.last_event_id,
+                     last_event_hash = excluded.last_event_hash,
+                     events_seen = excluded.events_seen,
+                     updated_at = excluded.updated_at",
+                params![
+                    agent_id,
+                    target_runtime,
+                    target_session_id,
+                    upd.source_runtime.as_str(),
+                    upd.source_session_id,
+                    upd.last_event_id,
+                    upd.last_event_hash,
+                    upd.events_seen as i64,
+                    now,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn dump(&self) -> Result<LedgerDump> {
         let Some(conn) = self.open_existing()? else {
             return Ok(LedgerDump {
                 schema_version: 0,
                 personas: Vec::new(),
                 agents: Vec::new(),
+                cursors: Vec::new(),
             });
         };
         let schema_version: u32 = conn.query_row("pragma user_version", [], |row| row.get(0))?;
@@ -434,10 +526,12 @@ impl Store {
         for id in ids {
             agents.push(load_agent_detail(&conn, &id)?);
         }
+        let cursors = load_cursors_for_agent(&conn, None)?;
         Ok(LedgerDump {
             schema_version,
             personas,
             agents,
+            cursors,
         })
     }
 }
@@ -454,7 +548,10 @@ fn configure_conn(conn: &Connection) -> Result<()> {
 fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: u32 = tx.query_row("pragma user_version", [], |row| row.get(0))?;
-    if version == 0 {
+    if version > SCHEMA_VERSION {
+        bail!("unsupported ledger schema version {version} (expected <= {SCHEMA_VERSION})");
+    }
+    if version < 1 {
         tx.execute_batch(
             "create table if not exists personas (
                 id text primary key,
@@ -490,8 +587,23 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             );
             pragma user_version = 1;",
         )?;
-    } else if version > SCHEMA_VERSION {
-        bail!("unsupported ledger schema version {version} (expected <= {SCHEMA_VERSION})");
+    }
+    if version < 2 {
+        tx.execute_batch(
+            "create table if not exists agent_cursors (
+                agent_id text not null references agents(id) on delete cascade,
+                target_runtime text not null,
+                target_session_id text not null,
+                source_runtime text not null,
+                source_session_id text not null,
+                last_event_id text not null,
+                last_event_hash text not null,
+                events_seen integer not null,
+                updated_at text not null,
+                primary key (agent_id, target_runtime, target_session_id, source_runtime, source_session_id)
+            );
+            pragma user_version = 2;",
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -733,6 +845,7 @@ fn load_agent_detail(conn: &Connection, agent_id: &str) -> Result<AgentDetail> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let hops = load_hops(conn, &id)?;
+    let cursors = load_cursors_for_agent(conn, Some(&id))?;
 
     Ok(AgentDetail {
         id,
@@ -741,8 +854,63 @@ fn load_agent_detail(conn: &Connection, agent_id: &str) -> Result<AgentDetail> {
         persona,
         parent_ids,
         hops,
+        cursors,
         created_at: parse_rfc3339(&created_raw)?,
         updated_at: parse_rfc3339(&updated_raw)?,
+    })
+}
+
+fn load_cursors_for_agent(conn: &Connection, agent_id: Option<&str>) -> Result<Vec<CursorRecord>> {
+    let mut rows = Vec::new();
+    match agent_id {
+        Some(aid) => {
+            let mut stmt = conn.prepare(
+                "select agent_id, target_runtime, target_session_id,
+                        source_runtime, source_session_id,
+                        last_event_id, last_event_hash, events_seen, updated_at
+                 from agent_cursors
+                 where agent_id = ?1
+                 order by updated_at desc, source_session_id asc",
+            )?;
+            for row in stmt.query_map([aid], row_to_cursor)? {
+                rows.push(row?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "select agent_id, target_runtime, target_session_id,
+                        source_runtime, source_session_id,
+                        last_event_id, last_event_hash, events_seen, updated_at
+                 from agent_cursors
+                 order by updated_at desc, agent_id asc, source_session_id asc",
+            )?;
+            for row in stmt.query_map([], row_to_cursor)? {
+                rows.push(row?);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn row_to_cursor(row: &rusqlite::Row<'_>) -> rusqlite::Result<CursorRecord> {
+    let source_rt_raw: String = row.get(3)?;
+    let source_runtime = Runtime::parse(&source_rt_raw)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+    let events_seen: i64 = row.get(7)?;
+    let updated_raw: String = row.get(8)?;
+    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+    Ok(CursorRecord {
+        agent_id: row.get(0)?,
+        target_runtime: row.get(1)?,
+        target_session_id: row.get(2)?,
+        source_runtime,
+        source_session_id: row.get(4)?,
+        last_event_id: row.get(5)?,
+        last_event_hash: row.get(6)?,
+        events_seen: events_seen.max(0) as usize,
+        updated_at,
     })
 }
 
@@ -1034,8 +1202,95 @@ mod tests {
         assert!(cleared.persona.is_none());
 
         let dump = store.dump().expect("dump");
-        assert_eq!(dump.schema_version, 1);
+        assert_eq!(dump.schema_version, SCHEMA_VERSION);
         assert_eq!(dump.personas.len(), 1);
         assert_eq!(dump.agents.len(), 1);
+    }
+
+    #[test]
+    fn cursors_upsert_read_and_migrate_from_v1() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("ledger.db");
+        // Seed a v1 database manually to verify automatic v1 -> v2 migration.
+        {
+            let conn = Connection::open(&db).expect("open v1");
+            conn.execute_batch(
+                "create table personas (
+                    id text primary key, name text not null unique,
+                    notes text not null default '', prompt_path text,
+                    created_at text not null, updated_at text not null
+                );
+                create table agents (
+                    id text primary key, name text not null unique,
+                    persona_id text, status text not null default 'active',
+                    created_at text not null, updated_at text not null
+                );
+                create table agent_parents (
+                    agent_id text not null, parent_agent_id text not null,
+                    primary key (agent_id, parent_agent_id)
+                );
+                create table agent_sessions (
+                    agent_id text not null, seq integer not null,
+                    runtime text not null, session_id text not null,
+                    workspace text, added_at text not null,
+                    primary key (agent_id, seq)
+                );
+                pragma user_version = 1;",
+            )
+            .expect("seed v1");
+        }
+
+        let store = Store::at(dir.path());
+        let agent = store.create_agent("kobo", None, &[]).expect("agent");
+
+        store
+            .upsert_cursors(
+                &agent.id,
+                "agy",
+                "uuid-1",
+                &[CursorUpdate {
+                    source_runtime: Runtime::OpenCode,
+                    source_session_id: "ses_1",
+                    last_event_id: "e10",
+                    last_event_hash: "0123456789abcdef",
+                    events_seen: 10,
+                }],
+            )
+            .expect("upsert");
+
+        let map = store
+            .load_cursors_for_target(&agent.id, "agy", "uuid-1")
+            .expect("load cursors");
+        let rec = map
+            .get(&(Runtime::OpenCode, "ses_1".to_owned()))
+            .expect("rec");
+        assert_eq!(rec.last_event_id, "e10");
+        assert_eq!(rec.events_seen, 10);
+
+        // Update existing cursor row idempotently.
+        store
+            .upsert_cursors(
+                &agent.id,
+                "agy",
+                "uuid-1",
+                &[CursorUpdate {
+                    source_runtime: Runtime::OpenCode,
+                    source_session_id: "ses_1",
+                    last_event_id: "e15",
+                    last_event_hash: "fedcba9876543210",
+                    events_seen: 15,
+                }],
+            )
+            .expect("update cursor");
+        let map2 = store
+            .load_cursors_for_target(&agent.id, "agy", "uuid-1")
+            .expect("load updated");
+        assert_eq!(
+            map2.get(&(Runtime::OpenCode, "ses_1".to_owned()))
+                .unwrap()
+                .last_event_id,
+            "e15"
+        );
+        assert_eq!(store.dump().unwrap().schema_version, 2);
     }
 }

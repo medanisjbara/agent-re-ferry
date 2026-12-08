@@ -160,6 +160,26 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Digest unseen events across an agent's session timeline since its cursor.
+    Digest {
+        /// Agent name, id, or unique id prefix.
+        agent: String,
+        /// Target session id/prefix (skips this session and tracks per-target cursors).
+        #[arg(long = "for")]
+        target: Option<String>,
+        /// Filter by runtime (`agy`|`opencode`) or start from a specific session id/prefix.
+        #[arg(long)]
+        since: Option<String>,
+        /// Advance stored cursors to the end of each digested hop.
+        #[arg(long)]
+        mark_seen: bool,
+        /// Maximum characters kept per tool output block.
+        #[arg(long, default_value_t = 400)]
+        max_tool_output: usize,
+        /// Emit JSON on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -402,6 +422,165 @@ fn run_agent(command: AgentCommand) -> Result<()> {
             let detail = store.set_agent_status(&agent, status)?;
             render_agent_detail(&detail, json)
         }
+        AgentCommand::Digest {
+            agent,
+            target,
+            since,
+            mark_seen,
+            max_tool_output,
+            json,
+        } => run_agent_digest(
+            &store,
+            &agent,
+            target.as_deref(),
+            since.as_deref(),
+            mark_seen,
+            max_tool_output,
+            json,
+        ),
+    }
+}
+
+fn run_agent_digest(
+    store: &ledger::Store,
+    agent: &str,
+    target: Option<&str>,
+    since: Option<&str>,
+    mark_seen: bool,
+    max_tool_output: usize,
+    json: bool,
+) -> Result<()> {
+    let detail = store.show_agent(agent)?;
+    let (target_rt, target_sid) = resolve_cursor_target(&detail.hops, target)?;
+    let cursors = store.load_cursors_for_target(&detail.id, &target_rt, &target_sid)?;
+    let selected_hops = select_hops(&detail.hops, since)?;
+
+    let options = transcript::ReduceOptions {
+        max_tool_output_chars: max_tool_output,
+        ..Default::default()
+    };
+
+    let mut hop_deltas = Vec::new();
+    let mut watermarks = Vec::new();
+    let mut total_unseen_events = 0usize;
+
+    for hop in selected_hops {
+        if hop.runtime.as_str() == target_rt && hop.session_id == target_sid {
+            continue;
+        }
+        let digest = digest_native_session(hop.runtime, &hop.session_id, options)?;
+        let existing = cursors
+            .get(&(hop.runtime, hop.session_id.clone()))
+            .map(|c| (c.last_event_id.as_str(), c.last_event_hash.as_str()));
+        let sliced = transcript::slice_delta(digest, existing);
+        total_unseen_events += sliced.digest.events.len();
+        if let Some(wm) = sliced.watermark {
+            watermarks.push((hop.runtime, hop.session_id.clone(), wm));
+        }
+        hop_deltas.push(transcript::HopDelta {
+            seq: hop.seq,
+            total_events: sliced.total_events,
+            skipped_events: sliced.skipped_events,
+            cursor_reset: sliced.cursor_reset,
+            digest: sliced.digest,
+        });
+    }
+
+    if mark_seen {
+        let updates: Vec<ledger::CursorUpdate<'_>> = watermarks
+            .iter()
+            .map(|(rt, sid, wm)| ledger::CursorUpdate {
+                source_runtime: *rt,
+                source_session_id: sid,
+                last_event_id: &wm.event_id,
+                last_event_hash: &wm.event_hash,
+                events_seen: wm.events_seen,
+            })
+            .collect();
+        store.upsert_cursors(&detail.id, &target_rt, &target_sid, &updates)?;
+    }
+
+    let agent_digest = transcript::AgentDigest {
+        agent_id: detail.id,
+        agent_name: detail.name,
+        target_runtime: target_rt,
+        target_session_id: target_sid,
+        total_unseen_events,
+        hops: hop_deltas,
+    };
+
+    if json {
+        render::json(&agent_digest)
+    } else {
+        render::agent_digest_text(&agent_digest, mark_seen)
+    }
+}
+
+fn resolve_cursor_target(
+    hops: &[model::AgentHop],
+    target: Option<&str>,
+) -> Result<(String, String)> {
+    let Some(raw) = target else {
+        return Ok(("*".to_owned(), "*".to_owned()));
+    };
+    let matching: Vec<&model::AgentHop> = hops
+        .iter()
+        .filter(|h| h.session_id == raw || h.session_id.starts_with(raw))
+        .collect();
+    if let Some(exact) = matching.iter().find(|h| h.session_id == raw) {
+        return Ok((exact.runtime.as_str().to_owned(), exact.session_id.clone()));
+    }
+    match matching.len() {
+        1 => Ok((
+            matching[0].runtime.as_str().to_owned(),
+            matching[0].session_id.clone(),
+        )),
+        0 => {
+            let native = resolve_native_session(None, raw)?;
+            Ok((native.runtime.as_str().to_owned(), native.id))
+        }
+        _ => {
+            let ids: Vec<&str> = matching.iter().map(|h| h.session_id.as_str()).collect();
+            bail!(
+                "ambiguous target session prefix '{raw}': {}",
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+fn select_hops<'a>(
+    hops: &'a [model::AgentHop],
+    since: Option<&str>,
+) -> Result<Vec<&'a model::AgentHop>> {
+    let Some(filter) = since else {
+        return Ok(hops.iter().collect());
+    };
+    if let Ok(rt) = Runtime::parse(filter) {
+        return Ok(hops.iter().filter(|h| h.runtime == rt).collect());
+    }
+    if let Some(pos) = hops.iter().position(|h| h.session_id == filter) {
+        return Ok(hops[pos..].iter().collect());
+    }
+    let matches: Vec<usize> = hops
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.session_id.starts_with(filter))
+        .map(|(idx, _)| idx)
+        .collect();
+    match matches.len() {
+        0 => bail!("no hop or runtime matching --since '{filter}'"),
+        1 => Ok(hops[matches[0]..].iter().collect()),
+        _ => {
+            let ids: Vec<&str> = matches
+                .iter()
+                .map(|&i| hops[i].session_id.as_str())
+                .collect();
+            bail!(
+                "ambiguous --since session prefix '{filter}': {}",
+                ids.join(", ")
+            );
+        }
     }
 }
 
@@ -514,12 +693,7 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 max_tool_output_chars: max_tool_output,
                 ..Default::default()
             };
-            let digest = match target {
-                RuntimeArg::OpenCode => {
-                    adapters::opencode::Store::from_env()?.digest(&id, options)?
-                }
-                RuntimeArg::Agy => adapters::agy::Store::from_env()?.digest(&id, options)?,
-            };
+            let digest = digest_native_session(target.into(), &id, options)?;
 
             if json {
                 render::json(&digest)
@@ -527,6 +701,17 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 render::digest_text(&digest)
             }
         }
+    }
+}
+
+fn digest_native_session(
+    runtime: Runtime,
+    id_or_prefix: &str,
+    options: transcript::ReduceOptions,
+) -> Result<transcript::Digest> {
+    match runtime {
+        Runtime::OpenCode => adapters::opencode::Store::from_env()?.digest(id_or_prefix, options),
+        Runtime::Agy => adapters::agy::Store::from_env()?.digest(id_or_prefix, options),
     }
 }
 
@@ -772,6 +957,33 @@ mod tests {
             Command::Debug {
                 command: DebugCommand::Dump
             }
+        ));
+
+        let agent_digest = Cli::try_parse_from([
+            "arferry",
+            "agent",
+            "digest",
+            "kobo",
+            "--for",
+            "34b48908",
+            "--since",
+            "opencode",
+            "--mark-seen",
+            "--json",
+        ])
+        .expect("parse agent digest");
+        assert!(matches!(
+            agent_digest.command,
+            Command::Agent {
+                command: AgentCommand::Digest {
+                    agent,
+                    target: Some(_),
+                    since: Some(_),
+                    mark_seen: true,
+                    max_tool_output: 400,
+                    json: true,
+                }
+            } if agent == "kobo"
         ));
     }
 

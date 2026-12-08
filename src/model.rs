@@ -162,6 +162,19 @@ pub struct AgentSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CursorRecord {
+    pub agent_id: String,
+    pub target_runtime: String,
+    pub target_session_id: String,
+    pub source_runtime: Runtime,
+    pub source_session_id: String,
+    pub last_event_id: String,
+    pub last_event_hash: String,
+    pub events_seen: usize,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AgentDetail {
     pub id: String,
     pub name: String,
@@ -170,6 +183,8 @@ pub struct AgentDetail {
     pub persona: Option<Persona>,
     pub parent_ids: Vec<String>,
     pub hops: Vec<AgentHop>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cursors: Vec<CursorRecord>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -185,4 +200,5 @@ pub struct LedgerDump {
     pub schema_version: u32,
     pub personas: Vec<Persona>,
     pub agents: Vec<AgentDetail>,
+    pub cursors: Vec<CursorRecord>,
 }
