@@ -50,6 +50,13 @@ pub struct Session {
     /// Names of the ledger agents that own this session (empty when unlinked).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub owners: Vec<String>,
+    /// Hidden from the default listing by the runtime (`--archived` shows it).
+    #[serde(skip_serializing_if = "is_false")]
+    pub archived: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Session {

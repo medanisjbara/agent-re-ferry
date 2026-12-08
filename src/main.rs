@@ -301,6 +301,9 @@ enum SessionCommand {
         /// Only include sessions owned by this agent (name).
         #[arg(long, conflicts_with = "unlinked")]
         agent: Option<String>,
+        /// Include sessions the runtime has archived.
+        #[arg(long)]
+        archived: bool,
         /// Print full session IDs only, one per line.
         #[arg(short, long, conflicts_with = "json")]
         quiet: bool,
@@ -896,6 +899,7 @@ fn run_session(command: SessionCommand) -> Result<()> {
             workspace,
             unlinked,
             agent,
+            archived,
             quiet,
             json,
         } => {
@@ -904,7 +908,12 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 sessions.extend(adapters::agy::Store::from_env()?.list()?);
             }
             if runtime.is_none() || matches!(runtime, Some(RuntimeArg::OpenCode)) {
-                sessions.extend(adapters::opencode::Store::from_env()?.list()?);
+                let store = adapters::opencode::Store::from_env()?;
+                sessions.extend(if archived {
+                    store.list_including_archived()?
+                } else {
+                    store.list()?
+                });
             }
             let owners = ledger::Store::from_env()?.session_owners()?;
             for session in &mut sessions {
@@ -1339,6 +1348,7 @@ mod tests {
                     workspace: None,
                     unlinked: false,
                     agent: None,
+                    archived: false,
                     quiet: false,
                     json: false,
                 }
@@ -1369,6 +1379,7 @@ mod tests {
                     workspace: Some(_),
                     unlinked: false,
                     agent: None,
+                    archived: false,
                     quiet: true,
                     json: false,
                 }
@@ -1478,6 +1489,7 @@ mod tests {
             status: String::new(),
             last_for_workspace: false,
             owners: Vec::new(),
+            archived: false,
         }
     }
 

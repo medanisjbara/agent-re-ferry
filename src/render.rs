@@ -413,7 +413,12 @@ pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
             runtime: session.runtime.as_str(),
             age: age(session.updated_at, now),
             steps: session.steps.to_string(),
-            id: format!("{}{}", indent(*depth, &session.id), last_marker(session)),
+            id: format!(
+                "{}{}{}",
+                indent(*depth, &session.id),
+                last_marker(session),
+                if session.archived { "~" } else { "" }
+            ),
             agent: agent_label(&session.owners),
             workspace: truncate(
                 &short_workspace(session.workspace.as_deref()),
@@ -464,6 +469,9 @@ pub fn table(sessions: &[Session], hidden_subagents: usize) -> Result<()> {
     }
     if sessions.iter().any(|session| session.last_for_workspace) {
         write!(out, " · * = last in workspace")?;
+    }
+    if sessions.iter().any(|session| session.archived) {
+        write!(out, " · ~ = archived")?;
     }
     writeln!(out)?;
     Ok(())
@@ -877,6 +885,7 @@ mod tests {
             status: String::new(),
             last_for_workspace: last,
             owners: Vec::new(),
+            archived: false,
         }
     }
 

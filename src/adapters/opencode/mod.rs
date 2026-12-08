@@ -57,6 +57,17 @@ impl Store {
 
 impl Source for Store {
     fn list(&self) -> Result<Vec<Session>> {
+        self.list_impl(false)
+    }
+}
+
+impl Store {
+    /// Every session including runtime-archived ones (`archived: true`), for `session ls --archived`.
+    pub fn list_including_archived(&self) -> Result<Vec<Session>> {
+        self.list_impl(true)
+    }
+
+    fn list_impl(&self, include_archived: bool) -> Result<Vec<Session>> {
         let db = self.db_path();
         if !db.exists() {
             eprintln!(
@@ -72,20 +83,21 @@ impl Source for Store {
         let mut stmt = conn
             .prepare(
                 "select s.id, s.title, s.directory, s.time_updated, s.parent_id,
-                        s.idle_outcome, coalesce(m.msg_count, 0) as steps
+                        s.idle_outcome, coalesce(m.msg_count, 0) as steps,
+                        s.time_archived is not null as archived
                  from session_v2 s
                  left join (
                      select session_id, count(*) as msg_count
                      from session_message
                      group by session_id
                  ) m on m.session_id = s.id
-                 where s.time_archived is null
+                 where ?1 or s.time_archived is null
                  order by s.time_updated desc",
             )
             .with_context(|| format!("reading {}", db.display()))?;
 
         let rows = stmt
-            .query_map([], |row| {
+            .query_map([include_archived], |row| {
                 Ok(RawRow {
                     id: row.get(0)?,
                     title: row.get(1)?,
@@ -94,6 +106,7 @@ impl Source for Store {
                     parent_id: row.get(4)?,
                     idle_outcome: row.get(5)?,
                     steps: row.get(6)?,
+                    archived: row.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -113,6 +126,7 @@ struct RawRow {
     parent_id: Option<String>,
     idle_outcome: Option<String>,
     steps: i64,
+    archived: bool,
 }
 
 impl RawRow {
@@ -134,6 +148,7 @@ impl RawRow {
             status: self.idle_outcome.unwrap_or_default(),
             last_for_workspace: false,
             owners: Vec::new(),
+            archived: self.archived,
         }
     }
 }
@@ -300,6 +315,25 @@ mod tests {
             Some(Path::new("/home/u/repos/b"))
         );
         assert!(sessions[0].updated_at.is_some());
+        assert!(sessions.iter().all(|s| !s.archived));
+
+        let all = Store::at(dir.path())
+            .list_including_archived()
+            .expect("list all");
+        assert_eq!(
+            all.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["ses_archived", "ses_newer", "ses_older"]
+        );
+        let archived = all
+            .iter()
+            .find(|s| s.id == "ses_archived")
+            .expect("archived");
+        assert!(archived.archived);
+        assert!(
+            all.iter()
+                .filter(|s| s.id != "ses_archived")
+                .all(|s| !s.archived)
+        );
     }
 
     #[test]
