@@ -103,6 +103,229 @@ pub fn agent_digest_text(digest: &AgentDigest, marked_seen: bool) -> Result<()> 
     Ok(())
 }
 
+pub fn handoff_status(detail: &AgentDetail, digest: &AgentDigest) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent:  {} ({})", detail.name, detail.id)?;
+    let target_hop = detail.hops.iter().find(|h| {
+        h.runtime.as_str() == digest.target_runtime && h.session_id == digest.target_session_id
+    });
+    match target_hop {
+        Some(hop) => writeln!(
+            out,
+            "target: {}:{} (hop {})",
+            digest.target_runtime, digest.target_session_id, hop.seq
+        )?,
+        None => writeln!(
+            out,
+            "target: {}:{}",
+            digest.target_runtime, digest.target_session_id
+        )?,
+    }
+    if let Some(persona) = &detail.persona {
+        writeln!(out, "persona: {}", persona.name)?;
+    }
+
+    struct Row {
+        seq: u32,
+        runtime: String,
+        session: String,
+        unseen: String,
+        total: String,
+        state: String,
+    }
+    let rows: Vec<Row> = detail
+        .hops
+        .iter()
+        .map(|hop| {
+            let delta = digest.hops.iter().find(|d| d.seq == hop.seq);
+            let (unseen, total, state) = match delta {
+                Some(d) if d.digest.events.is_empty() => (
+                    "+0".to_owned(),
+                    d.total_events.to_string(),
+                    if d.cursor_reset {
+                        "cursor reset"
+                    } else {
+                        "up to date"
+                    }
+                    .to_owned(),
+                ),
+                Some(d) => (
+                    format!("+{}", d.digest.events.len()),
+                    d.total_events.to_string(),
+                    if d.cursor_reset {
+                        "cursor reset"
+                    } else {
+                        "new"
+                    }
+                    .to_owned(),
+                ),
+                None => ("(target)".to_owned(), "-".to_owned(), "-".to_owned()),
+            };
+            Row {
+                seq: hop.seq,
+                runtime: hop.runtime.as_str().to_owned(),
+                session: short_id(&hop.session_id),
+                unseen,
+                total,
+                state,
+            }
+        })
+        .collect();
+
+    let seq_w = rows
+        .iter()
+        .map(|r| r.seq.to_string().len())
+        .max()
+        .unwrap_or(1)
+        .max("HOP".len());
+    let runtime_w = rows
+        .iter()
+        .map(|r| r.runtime.len())
+        .max()
+        .unwrap_or(0)
+        .max("RUNTIME".len());
+    let session_w = rows
+        .iter()
+        .map(|r| r.session.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("SESSION".len());
+    let unseen_w = rows
+        .iter()
+        .map(|r| r.unseen.len())
+        .max()
+        .unwrap_or(0)
+        .max("UNSEEN".len());
+    let total_w = rows
+        .iter()
+        .map(|r| r.total.len())
+        .max()
+        .unwrap_or(0)
+        .max("TOTAL".len());
+
+    writeln!(out)?;
+    writeln!(
+        out,
+        "{:>seq_w$}  {:runtime_w$}  {:session_w$}  {:>unseen_w$}  {:>total_w$}  STATE",
+        "HOP", "RUNTIME", "SESSION", "UNSEEN", "TOTAL"
+    )?;
+    for row in &rows {
+        writeln!(
+            out,
+            "{:seq_w$}  {:runtime_w$}  {:session_w$}  {:>unseen_w$}  {:>total_w$}  {}",
+            row.seq, row.runtime, row.session, row.unseen, row.total, row.state
+        )?;
+    }
+
+    writeln!(out)?;
+    if digest.total_unseen_events == 0 {
+        writeln!(out, "up to date: no unseen events for this target")?;
+    } else {
+        writeln!(
+            out,
+            "{} unseen event(s) · 'arferry agent handoff -C {} diff' to read them",
+            digest.total_unseen_events, detail.name
+        )?;
+    }
+    Ok(())
+}
+
+pub fn agent_diff_stat(digest: &AgentDigest) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent:  {} ({})", digest.agent_name, digest.agent_id)?;
+    writeln!(
+        out,
+        "target: {}:{}",
+        digest.target_runtime, digest.target_session_id
+    )?;
+    if digest.total_unseen_events == 0 {
+        writeln!(out, "\nnothing unseen")?;
+        return Ok(());
+    }
+
+    for hop in &digest.hops {
+        if hop.digest.events.is_empty() {
+            continue;
+        }
+        let mut user = 0;
+        let mut assistant = 0;
+        let mut tool = 0;
+        let mut failed = 0;
+        let mut other = 0;
+        let mut files = std::collections::BTreeSet::new();
+        let mut bytes = 0;
+        for event in &hop.digest.events {
+            bytes += serde_json::to_vec(event).map(|v| v.len()).unwrap_or(0);
+            match event.kind {
+                EventKind::User => user += 1,
+                EventKind::Assistant => assistant += 1,
+                EventKind::ToolCall => {
+                    tool += 1;
+                    if let Some(t) = &event.tool {
+                        if t.failed() {
+                            failed += 1;
+                        }
+                        files.extend(t.paths.iter().map(String::as_str));
+                    }
+                }
+                _ => other += 1,
+            }
+        }
+        writeln!(
+            out,
+            "\nhop {} · {}:{} · +{} unseen / {} total{}",
+            hop.seq,
+            hop.digest.runtime.as_str(),
+            hop.digest.session_id,
+            hop.digest.events.len(),
+            hop.total_events,
+            if hop.cursor_reset {
+                " · cursor reset"
+            } else {
+                ""
+            }
+        )?;
+        writeln!(
+            out,
+            "  user {user} · assistant {assistant} · tool {tool} ({failed} failed) · other {other}"
+        )?;
+        writeln!(
+            out,
+            "  files {} · ~{} of reduced text",
+            files.len(),
+            human_bytes(bytes)
+        )?;
+    }
+    Ok(())
+}
+
+pub fn handoff_commit(digest: &AgentDigest) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "agent:  {} ({})", digest.agent_name, digest.agent_id)?;
+    writeln!(
+        out,
+        "target: {}:{}",
+        digest.target_runtime, digest.target_session_id
+    )?;
+    let hops: Vec<_> = digest
+        .hops
+        .iter()
+        .filter(|hop| !hop.digest.events.is_empty())
+        .collect();
+    writeln!(out, "committed {} hop(s):", hops.len())?;
+    for hop in hops {
+        writeln!(
+            out,
+            "  {}:{}  +{} event(s) → {} total",
+            hop.digest.runtime.as_str(),
+            hop.digest.session_id,
+            hop.digest.events.len(),
+            hop.total_events
+        )?;
+    }
+    Ok(())
+}
+
 fn write_events(out: &mut impl Write, events: &[Event]) -> Result<()> {
     for event in events {
         let ts = event
@@ -145,7 +368,7 @@ fn write_events(out: &mut impl Write, events: &[Event]) -> Result<()> {
     Ok(())
 }
 
-fn human_bytes(bytes: usize) -> String {
+pub(crate) fn human_bytes(bytes: usize) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
     let b = bytes as f64;
@@ -366,6 +589,10 @@ pub fn agent_show(detail: &AgentDetail) -> Result<()> {
     match &detail.persona {
         Some(p) => writeln!(out, "persona: {} ({})", p.name, p.id)?,
         None => writeln!(out, "persona: -")?,
+    }
+    match &detail.current_target {
+        Some(t) => writeln!(out, "target:  {}:{}", t.runtime.as_str(), t.session_id)?,
+        None => writeln!(out, "target:  - (latest hop)")?,
     }
     if !detail.parent_ids.is_empty() {
         writeln!(out, "parents: {}", detail.parent_ids.join(", "))?;

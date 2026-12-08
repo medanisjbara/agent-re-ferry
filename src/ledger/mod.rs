@@ -19,7 +19,7 @@ use crate::model::{
 };
 
 pub const HOME_ENV: &str = "ARFERRY_HOME";
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct CursorUpdate<'a> {
@@ -333,6 +333,12 @@ impl Store {
              where agent_id = ?1 and source_runtime = ?2 and source_session_id = ?3",
             params![agent_id, removed.runtime.as_str(), removed.session_id],
         )?;
+        tx.execute(
+            "update agents
+             set current_runtime = null, current_session_id = null
+             where id = ?1 and current_runtime = ?2 and current_session_id = ?3",
+            params![agent_id, removed.runtime.as_str(), removed.session_id],
+        )?;
         rewrite_hops(&tx, &agent_id, &hops, Utc::now())?;
         let detail = load_agent_detail(&tx, &agent_id)?;
         tx.commit()?;
@@ -425,6 +431,30 @@ impl Store {
         tx.execute(
             "update agents set status = ?1, updated_at = ?2 where id = ?3",
             params![status.as_str(), now, agent_id],
+        )?;
+        let detail = load_agent_detail(&tx, &agent_id)?;
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    /// Sets (or clears) the agent's current target hop: its HEAD.
+    pub fn set_current_target(
+        &self,
+        agent: &str,
+        target: Option<(Runtime, &str)>,
+    ) -> Result<AgentDetail> {
+        let mut conn = self.open_rw()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let agent_id = resolve_agent_id(&tx, agent)?;
+        let (runtime, session_id) = match target {
+            Some((runtime, session_id)) => (Some(runtime.as_str()), Some(session_id)),
+            None => (None, None),
+        };
+        tx.execute(
+            "update agents
+             set current_runtime = ?1, current_session_id = ?2, updated_at = ?3
+             where id = ?4",
+            params![runtime, session_id, Utc::now().to_rfc3339(), agent_id],
         )?;
         let detail = load_agent_detail(&tx, &agent_id)?;
         tx.commit()?;
@@ -603,6 +633,13 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 primary key (agent_id, target_runtime, target_session_id, source_runtime, source_session_id)
             );
             pragma user_version = 2;",
+        )?;
+    }
+    if version < 3 {
+        tx.execute_batch(
+            "alter table agents add column current_runtime text;
+             alter table agents add column current_session_id text;
+             pragma user_version = 3;",
         )?;
     }
     tx.commit()?;
@@ -814,21 +851,25 @@ fn load_hops(conn: &Connection, agent_id: &str) -> Result<Vec<AgentHop>> {
 }
 
 fn load_agent_detail(conn: &Connection, agent_id: &str) -> Result<AgentDetail> {
-    let (id, name, persona_id, status_raw, created_raw, updated_raw) = conn.query_row(
-        "select id, name, persona_id, status, created_at, updated_at
-         from agents where id = ?1",
-        [agent_id],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        },
-    )?;
+    let (id, name, persona_id, status_raw, created_raw, updated_raw, current_rt, current_sid) =
+        conn.query_row(
+            "select id, name, persona_id, status, created_at, updated_at,
+                    current_runtime, current_session_id
+             from agents where id = ?1",
+            [agent_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )?;
 
     let persona = match persona_id {
         Some(pid) => Some(load_persona_by_id(conn, &pid)?),
@@ -846,12 +887,20 @@ fn load_agent_detail(conn: &Connection, agent_id: &str) -> Result<AgentDetail> {
 
     let hops = load_hops(conn, &id)?;
     let cursors = load_cursors_for_agent(conn, Some(&id))?;
+    let current_target = match (current_rt, current_sid) {
+        (Some(rt), Some(sid)) => Some(crate::model::AgentTarget {
+            runtime: Runtime::parse(&rt)?,
+            session_id: sid,
+        }),
+        _ => None,
+    };
 
     Ok(AgentDetail {
         id,
         name,
         status: AgentStatus::parse(&status_raw)?,
         persona,
+        current_target,
         parent_ids,
         hops,
         cursors,
@@ -1291,6 +1340,6 @@ mod tests {
                 .last_event_id,
             "e15"
         );
-        assert_eq!(store.dump().unwrap().schema_version, 2);
+        assert_eq!(store.dump().unwrap().schema_version, SCHEMA_VERSION);
     }
 }

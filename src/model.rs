@@ -174,6 +174,13 @@ pub struct CursorRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The hop an agent is currently "on": its HEAD, like a checked-out branch.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTarget {
+    pub runtime: Runtime,
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentDetail {
     pub id: String,
@@ -181,6 +188,8 @@ pub struct AgentDetail {
     pub status: AgentStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persona: Option<Persona>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_target: Option<AgentTarget>,
     pub parent_ids: Vec<String>,
     pub hops: Vec<AgentHop>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
