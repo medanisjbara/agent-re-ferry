@@ -161,19 +161,39 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Digest unseen events across an agent's session timeline since its cursor.
-    Digest {
-        /// Agent name, id, or unique id prefix.
-        agent: String,
-        /// Target session id/prefix (skips this session and tracks per-target cursors).
-        #[arg(long = "for")]
-        target: Option<String>,
+    /// Move continuity across an agent's session timeline: inspect, brief, commit.
+    Handoff(HandoffArgs),
+}
+
+#[derive(Debug, Args)]
+struct HandoffArgs {
+    /// Agent name, id, or unique id prefix.
+    #[arg(short = 'C', long = "agent")]
+    agent: String,
+    #[command(subcommand)]
+    command: HandoffCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HandoffCommand {
+    /// Show or change the agent's current target hop (HEAD).
+    Switch {
+        /// Session id/prefix or runtime name to switch to.
+        session: Option<String>,
+        /// Clear the stored target and fall back to the latest hop.
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Show what is unseen relative to the current target.
+    Status,
+    /// Show the unseen delta (or a per-hop summary with --stat).
+    Diff {
+        /// Print counts instead of the transcript.
+        #[arg(long)]
+        stat: bool,
         /// Filter by runtime (`agy`|`opencode`) or start from a specific session id/prefix.
         #[arg(long)]
         since: Option<String>,
-        /// Advance stored cursors to the end of each digested hop.
-        #[arg(long)]
-        mark_seen: bool,
         /// Maximum characters kept per tool output block.
         #[arg(long, default_value_t = 400)]
         max_tool_output: usize,
@@ -181,29 +201,20 @@ enum AgentCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Emit a deterministic markdown handoff of unseen events for a target.
-    Handoff {
-        /// Agent name, id, or unique id prefix.
-        agent: String,
-        /// Target session id/prefix, or a runtime name to use its latest hop.
-        #[arg(long = "to")]
-        target: String,
+    /// Emit the markdown handoff briefing.
+    Brief {
+        /// Write the briefing to this file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
         /// Filter by runtime (`agy`|`opencode`) or start from a specific session id/prefix.
         #[arg(long)]
         since: Option<String>,
-        /// Print the handoff to stdout (the default unless --out is given).
-        #[arg(long, conflicts_with = "out")]
-        print: bool,
-        /// Write the handoff to this file instead of stdout.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Preview without advancing stored cursors.
-        #[arg(long)]
-        peek: bool,
         /// Maximum characters kept per tool output block.
         #[arg(long, default_value_t = 400)]
         max_tool_output: usize,
     },
+    /// Accept the current state: advance cursors to the end of each hop.
+    Commit,
 }
 
 #[derive(Debug, Subcommand)]
@@ -292,7 +303,7 @@ enum SessionCommand {
         json: bool,
     },
     /// Emit a deterministically reduced transcript for a session.
-    Digest {
+    Transcript {
         /// Session id or unique prefix.
         id: String,
         /// Runtime owning the session (inferred from id format when omitted).
@@ -446,40 +457,7 @@ fn run_agent(command: AgentCommand) -> Result<()> {
             let detail = store.set_agent_status(&agent, status)?;
             render_agent_detail(&detail, json)
         }
-        AgentCommand::Digest {
-            agent,
-            target,
-            since,
-            mark_seen,
-            max_tool_output,
-            json,
-        } => run_agent_digest(
-            &store,
-            &agent,
-            target.as_deref(),
-            since.as_deref(),
-            mark_seen,
-            max_tool_output,
-            json,
-        ),
-        AgentCommand::Handoff {
-            agent,
-            target,
-            since,
-            print,
-            out,
-            peek,
-            max_tool_output,
-        } => run_agent_handoff(
-            &store,
-            &agent,
-            &target,
-            since.as_deref(),
-            print,
-            out.as_deref(),
-            peek,
-            max_tool_output,
-        ),
+        AgentCommand::Handoff(args) => run_handoff(&store, args),
     }
 }
 
@@ -492,12 +470,12 @@ struct AgentDelta {
 fn collect_agent_delta(
     store: &ledger::Store,
     detail: &model::AgentDetail,
-    target: Option<&str>,
+    target: (Runtime, &str),
     since: Option<&str>,
     options: transcript::ReduceOptions,
 ) -> Result<AgentDelta> {
-    let (target_rt, target_sid) = resolve_cursor_target(&detail.hops, target)?;
-    let cursors = store.load_cursors_for_target(&detail.id, &target_rt, &target_sid)?;
+    let (target_rt, target_sid) = target;
+    let cursors = store.load_cursors_for_target(&detail.id, target_rt.as_str(), target_sid)?;
     let selected_hops = select_hops(&detail.hops, since)?;
 
     let mut hop_deltas = Vec::new();
@@ -505,7 +483,7 @@ fn collect_agent_delta(
     let mut total_unseen_events = 0usize;
 
     for hop in selected_hops {
-        if hop.runtime.as_str() == target_rt && hop.session_id == target_sid {
+        if hop.runtime == target_rt && hop.session_id == target_sid {
             continue;
         }
         let digest = digest_native_session(hop.runtime, &hop.session_id, options)?;
@@ -529,8 +507,8 @@ fn collect_agent_delta(
     let digest = transcript::AgentDigest {
         agent_id: detail.id.clone(),
         agent_name: detail.name.clone(),
-        target_runtime: target_rt,
-        target_session_id: target_sid,
+        target_runtime: target_rt.as_str().to_owned(),
+        target_session_id: target_sid.to_owned(),
         total_unseen_events,
         hops: hop_deltas,
     };
@@ -560,60 +538,124 @@ fn mark_watermarks(
     )
 }
 
-fn run_agent_digest(
-    store: &ledger::Store,
-    agent: &str,
-    target: Option<&str>,
-    since: Option<&str>,
-    mark_seen: bool,
-    max_tool_output: usize,
-    json: bool,
-) -> Result<()> {
-    let detail = store.show_agent(agent)?;
-    let options = transcript::ReduceOptions {
-        max_tool_output_chars: max_tool_output,
-        ..Default::default()
-    };
-    let delta = collect_agent_delta(store, &detail, target, since, options)?;
-
-    if mark_seen {
-        mark_watermarks(store, &delta.digest, &delta.watermarks)?;
-    }
-
-    if json {
-        render::json(&delta.digest)
-    } else {
-        render::agent_digest_text(&delta.digest, mark_seen)
+fn run_handoff(store: &ledger::Store, args: HandoffArgs) -> Result<()> {
+    let agent = args.agent.as_str();
+    match args.command {
+        HandoffCommand::Switch { session, clear } => {
+            run_handoff_switch(store, agent, session.as_deref(), clear)
+        }
+        HandoffCommand::Status => run_handoff_status(store, agent),
+        HandoffCommand::Diff {
+            stat,
+            since,
+            max_tool_output,
+            json,
+        } => run_handoff_diff(store, agent, stat, since.as_deref(), max_tool_output, json),
+        HandoffCommand::Brief {
+            out,
+            since,
+            max_tool_output,
+        } => run_handoff_brief(
+            store,
+            agent,
+            out.as_deref(),
+            since.as_deref(),
+            max_tool_output,
+        ),
+        HandoffCommand::Commit => run_handoff_commit(store, agent),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_agent_handoff(
+fn run_handoff_switch(
     store: &ledger::Store,
     agent: &str,
-    target: &str,
-    since: Option<&str>,
-    print: bool,
-    out: Option<&Path>,
-    peek: bool,
-    max_tool_output: usize,
+    session: Option<&str>,
+    clear: bool,
 ) -> Result<()> {
     let detail = store.show_agent(agent)?;
-    let options = transcript::ReduceOptions {
-        max_tool_output_chars: max_tool_output,
-        ..Default::default()
-    };
-    let delta = collect_agent_delta(store, &detail, Some(target), since, options)?;
+    if clear {
+        let detail = store.set_current_target(&detail.id, None)?;
+        let (runtime, session_id) = resolve_head(&detail)?;
+        println!(
+            "cleared target; using the latest hop: {}:{}",
+            runtime.as_str(),
+            session_id
+        );
+        return Ok(());
+    }
 
+    let Some(raw) = session else {
+        let (runtime, session_id) = resolve_head(&detail)?;
+        if detail.current_target.is_some() {
+            println!("target: {}:{}", runtime.as_str(), session_id);
+        } else {
+            println!(
+                "target: {}:{} (default: latest hop; change it with 'switch <session>')",
+                runtime.as_str(),
+                session_id
+            );
+        }
+        return Ok(());
+    };
+
+    let hop = resolve_hop(&detail.hops, raw)?;
+    let (runtime, session_id, seq) = (hop.runtime, hop.session_id.clone(), hop.seq);
+    store.set_current_target(&detail.id, Some((runtime, &session_id)))?;
+    println!(
+        "switched target to {}:{} (hop {seq})",
+        runtime.as_str(),
+        session_id
+    );
+    Ok(())
+}
+
+fn run_handoff_status(store: &ledger::Store, agent: &str) -> Result<()> {
+    let detail = store.show_agent(agent)?;
+    let (runtime, session_id) = resolve_head(&detail)?;
+    let delta = collect_agent_delta(
+        store,
+        &detail,
+        (runtime, &session_id),
+        None,
+        transcript::ReduceOptions::default(),
+    )?;
+    render::handoff_status(&detail, &delta.digest)
+}
+
+fn run_handoff_diff(
+    store: &ledger::Store,
+    agent: &str,
+    stat: bool,
+    since: Option<&str>,
+    max_tool_output: usize,
+    json: bool,
+) -> Result<()> {
+    let (_, delta) = load_delta(store, agent, since, max_tool_output)?;
+    if json {
+        render::json(&delta.digest)
+    } else if stat {
+        render::agent_diff_stat(&delta.digest)
+    } else {
+        render::agent_digest_text(&delta.digest, false)
+    }
+}
+
+fn run_handoff_brief(
+    store: &ledger::Store,
+    agent: &str,
+    out: Option<&Path>,
+    since: Option<&str>,
+    max_tool_output: usize,
+) -> Result<()> {
+    let (detail, delta) = load_delta(store, agent, since, max_tool_output)?;
     let markdown = handoff::render(&handoff::Context {
         detail: &detail,
         digest: &delta.digest,
         generated_at: chrono::Utc::now(),
         max_tool_output,
     });
-
     match out {
-        Some(path) if !print => {
+        Some(path) => {
             std::fs::write(path, &markdown)
                 .map_err(|err| anyhow::anyhow!("writing {}: {err}", path.display()))?;
             eprintln!(
@@ -622,52 +664,99 @@ fn run_agent_handoff(
                 markdown.len()
             );
         }
-        _ => print!("{markdown}"),
-    }
-
-    if !peek {
-        mark_watermarks(store, &delta.digest, &delta.watermarks)?;
+        None => print!("{markdown}"),
     }
     Ok(())
 }
 
-fn resolve_cursor_target(
-    hops: &[model::AgentHop],
-    target: Option<&str>,
-) -> Result<(String, String)> {
-    let Some(raw) = target else {
-        return Ok(("*".to_owned(), "*".to_owned()));
+fn run_handoff_commit(store: &ledger::Store, agent: &str) -> Result<()> {
+    let detail = store.show_agent(agent)?;
+    let (runtime, session_id) = resolve_head(&detail)?;
+    let delta = collect_agent_delta(
+        store,
+        &detail,
+        (runtime, &session_id),
+        None,
+        transcript::ReduceOptions::default(),
+    )?;
+    if delta.digest.total_unseen_events == 0 {
+        println!(
+            "nothing to commit: {}:{} is up to date",
+            runtime.as_str(),
+            session_id
+        );
+        return Ok(());
+    }
+    mark_watermarks(store, &delta.digest, &delta.watermarks)?;
+    render::handoff_commit(&delta.digest)
+}
+
+fn load_delta(
+    store: &ledger::Store,
+    agent: &str,
+    since: Option<&str>,
+    max_tool_output: usize,
+) -> Result<(model::AgentDetail, AgentDelta)> {
+    let detail = store.show_agent(agent)?;
+    let (runtime, session_id) = resolve_head(&detail)?;
+    let options = transcript::ReduceOptions {
+        max_tool_output_chars: max_tool_output,
+        ..Default::default()
     };
+    let delta = collect_agent_delta(store, &detail, (runtime, &session_id), since, options)?;
+    Ok((detail, delta))
+}
+
+/// The hop an agent is on: its stored HEAD, else the latest hop.
+fn resolve_head(detail: &model::AgentDetail) -> Result<(Runtime, String)> {
+    if let Some(target) = &detail.current_target {
+        if detail
+            .hops
+            .iter()
+            .any(|h| h.runtime == target.runtime && h.session_id == target.session_id)
+        {
+            return Ok((target.runtime, target.session_id.clone()));
+        }
+        eprintln!(
+            "warning: stored target {}:{} is no longer a hop; using the latest hop",
+            target.runtime.as_str(),
+            target.session_id
+        );
+    }
+    detail
+        .hops
+        .last()
+        .map(|hop| (hop.runtime, hop.session_id.clone()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent '{}' has no session hops; attach one with 'arferry agent attach'",
+                detail.name
+            )
+        })
+}
+
+/// Resolves a hop by exact id, unique prefix, or runtime name (its latest hop).
+fn resolve_hop<'a>(hops: &'a [model::AgentHop], raw: &str) -> Result<&'a model::AgentHop> {
     if let Ok(runtime) = Runtime::parse(raw) {
-        let hop = hops
+        return hops
             .iter()
             .rev()
-            .find(|h| h.runtime == runtime)
-            .ok_or_else(|| anyhow::anyhow!("no hop from runtime '{raw}' attached to this agent"))?;
-        return Ok((runtime.as_str().to_owned(), hop.session_id.clone()));
+            .find(|hop| hop.runtime == runtime)
+            .ok_or_else(|| anyhow::anyhow!("no hop from runtime '{raw}' attached to this agent"));
+    }
+    if let Some(exact) = hops.iter().find(|hop| hop.session_id == raw) {
+        return Ok(exact);
     }
     let matching: Vec<&model::AgentHop> = hops
         .iter()
-        .filter(|h| h.session_id == raw || h.session_id.starts_with(raw))
+        .filter(|hop| hop.session_id.starts_with(raw))
         .collect();
-    if let Some(exact) = matching.iter().find(|h| h.session_id == raw) {
-        return Ok((exact.runtime.as_str().to_owned(), exact.session_id.clone()));
-    }
     match matching.len() {
-        1 => Ok((
-            matching[0].runtime.as_str().to_owned(),
-            matching[0].session_id.clone(),
-        )),
-        0 => {
-            let native = resolve_native_session(None, raw)?;
-            Ok((native.runtime.as_str().to_owned(), native.id))
-        }
+        1 => Ok(matching[0]),
+        0 => bail!("no attached hop matching '{raw}'"),
         _ => {
-            let ids: Vec<&str> = matching.iter().map(|h| h.session_id.as_str()).collect();
-            bail!(
-                "ambiguous target session prefix '{raw}': {}",
-                ids.join(", ")
-            );
+            let ids: Vec<&str> = matching.iter().map(|hop| hop.session_id.as_str()).collect();
+            bail!("ambiguous session prefix '{raw}': {}", ids.join(", "))
         }
     }
 }
@@ -805,7 +894,7 @@ fn run_session(command: SessionCommand) -> Result<()> {
                 render::table(&filtered.sessions, filtered.hidden_subagents)
             }
         }
-        SessionCommand::Digest {
+        SessionCommand::Transcript {
             id,
             runtime,
             max_tool_output,
@@ -1082,32 +1171,28 @@ mod tests {
             }
         ));
 
-        let agent_digest = Cli::try_parse_from([
-            "arferry",
-            "agent",
-            "digest",
-            "kobo",
-            "--for",
-            "34b48908",
-            "--since",
-            "opencode",
-            "--mark-seen",
+        let handoff = Cli::try_parse_from([
+            "arferry", "agent", "handoff", "-C", "kobo", "diff", "--stat", "--since", "opencode",
             "--json",
         ])
-        .expect("parse agent digest");
+        .expect("parse agent handoff diff");
         assert!(matches!(
-            agent_digest.command,
+            handoff.command,
             Command::Agent {
-                command: AgentCommand::Digest {
-                    agent,
-                    target: Some(_),
-                    since: Some(_),
-                    mark_seen: true,
-                    max_tool_output: 400,
-                    json: true,
-                }
+                command: AgentCommand::Handoff(HandoffArgs {
+                    ref agent,
+                    command: HandoffCommand::Diff {
+                        stat: true,
+                        since: Some(_),
+                        max_tool_output: 400,
+                        json: true,
+                    }
+                })
             } if agent == "kobo"
         ));
+
+        let missing = Cli::try_parse_from(["arferry", "agent", "handoff", "status"]).unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::MissingRequiredArgument);
     }
 
     #[test]
@@ -1233,11 +1318,11 @@ mod tests {
     }
 
     #[test]
-    fn session_digest_parses_id_and_flags() {
+    fn session_transcript_parses_id_and_flags() {
         let cli = Cli::try_parse_from([
             "arferry",
             "session",
-            "digest",
+            "transcript",
             "ses_daed8e46",
             "--max-tool-output",
             "250",
@@ -1248,7 +1333,7 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Session {
-                command: SessionCommand::Digest {
+                command: SessionCommand::Transcript {
                     id,
                     runtime: None,
                     max_tool_output: 250,
@@ -1256,49 +1341,6 @@ mod tests {
                 }
             } if id == "ses_daed8e46"
         ));
-    }
-
-    #[test]
-    fn handoff_parses_and_rejects_print_with_out() {
-        let cli = Cli::try_parse_from([
-            "arferry",
-            "agent",
-            "handoff",
-            "ferry-dev",
-            "--to",
-            "ses_daed8e46",
-            "--out",
-            "/tmp/opencode/handoff.md",
-            "--peek",
-        ])
-        .expect("parse handoff");
-        assert!(matches!(
-            cli.command,
-            Command::Agent {
-                command: AgentCommand::Handoff {
-                    ref agent,
-                    ref target,
-                    print: false,
-                    peek: true,
-                    max_tool_output: 400,
-                    ..
-                }
-            } if agent == "ferry-dev" && target == "ses_daed8e46"
-        ));
-
-        let conflict = Cli::try_parse_from([
-            "arferry",
-            "agent",
-            "handoff",
-            "ferry-dev",
-            "--to",
-            "agy",
-            "--out",
-            "/tmp/opencode/handoff.md",
-            "--print",
-        ])
-        .unwrap_err();
-        assert_eq!(conflict.kind(), ErrorKind::ArgumentConflict);
     }
 
     fn hop(seq: u32, runtime: Runtime, session: &str) -> model::AgentHop {
@@ -1312,20 +1354,68 @@ mod tests {
     }
 
     #[test]
-    fn cursor_target_accepts_a_runtime_name_and_prefers_the_latest_hop() {
+    fn resolve_hop_accepts_exact_prefix_and_runtime() {
         let hops = vec![
             hop(1, Runtime::OpenCode, "ses_a"),
             hop(2, Runtime::Agy, "agy_b"),
             hop(3, Runtime::Agy, "agy_c"),
         ];
 
-        let (rt, sid) = resolve_cursor_target(&hops, Some("opencode")).expect("runtime target");
-        assert_eq!((rt.as_str(), sid.as_str()), ("opencode", "ses_a"));
+        assert_eq!(resolve_hop(&hops, "opencode").expect("runtime").seq, 1);
+        // latest hop of a runtime wins
+        assert_eq!(resolve_hop(&hops, "agy").expect("runtime").seq, 3);
+        assert_eq!(resolve_hop(&hops, "agy_b").expect("exact").seq, 2);
+        assert_eq!(resolve_hop(&hops, "ses_").expect("prefix").seq, 1);
+        assert!(resolve_hop(&hops, "nope").is_err());
+    }
 
-        let (rt, sid) = resolve_cursor_target(&hops, Some("agy")).expect("runtime target");
-        assert_eq!((rt.as_str(), sid.as_str()), ("agy", "agy_c"));
+    fn detail_with(
+        hops: Vec<model::AgentHop>,
+        target: Option<model::AgentTarget>,
+    ) -> model::AgentDetail {
+        model::AgentDetail {
+            id: "ag_test".to_owned(),
+            name: "ferry".to_owned(),
+            status: AgentStatus::Active,
+            persona: None,
+            current_target: target,
+            parent_ids: Vec::new(),
+            hops,
+            cursors: Vec::new(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
 
-        let (rt, sid) = resolve_cursor_target(&hops, Some("agy_b")).expect("session target");
-        assert_eq!((rt.as_str(), sid.as_str()), ("agy", "agy_b"));
+    #[test]
+    fn resolve_head_prefers_the_stored_target_and_falls_back_to_the_latest_hop() {
+        let hops = vec![
+            hop(1, Runtime::OpenCode, "ses_a"),
+            hop(2, Runtime::Agy, "agy_b"),
+        ];
+
+        let latest = resolve_head(&detail_with(hops.clone(), None)).expect("latest");
+        assert_eq!((latest.0, latest.1.as_str()), (Runtime::Agy, "agy_b"));
+
+        let stored = resolve_head(&detail_with(
+            hops.clone(),
+            Some(model::AgentTarget {
+                runtime: Runtime::OpenCode,
+                session_id: "ses_a".to_owned(),
+            }),
+        ))
+        .expect("stored");
+        assert_eq!((stored.0, stored.1.as_str()), (Runtime::OpenCode, "ses_a"));
+
+        // A stale pointer degrades to the latest hop instead of failing.
+        let stale = resolve_head(&detail_with(
+            hops,
+            Some(model::AgentTarget {
+                runtime: Runtime::OpenCode,
+                session_id: "ses_gone".to_owned(),
+            }),
+        ))
+        .expect("stale");
+        assert_eq!((stale.0, stale.1.as_str()), (Runtime::Agy, "agy_b"));
     }
 }

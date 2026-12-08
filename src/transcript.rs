@@ -119,6 +119,16 @@ pub struct ToolEvent {
     pub error: Option<String>,
 }
 
+impl ToolEvent {
+    /// Whether the call ended in failure, was cancelled, or never finished.
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
+            || self.status.contains("error")
+            || self.status.contains("fail")
+            || self.status.contains("cancel")
+    }
+}
+
 /// Char-safe truncation returning `(text, was_truncated)`.
 pub fn truncate_chars(value: &str, max_chars: usize) -> (String, bool) {
     if max_chars == 0 {

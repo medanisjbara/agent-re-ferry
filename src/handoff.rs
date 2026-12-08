@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 
 use crate::model::AgentDetail;
 use crate::render::human_bytes;
-use crate::transcript::{AgentDigest, Event, EventKind, fnv1a};
+use crate::transcript::{AgentDigest, Event, EventKind, ToolEvent, fnv1a};
 
 const MAX_INTENT_CHARS: usize = 2000;
 const MAX_OPEN_LOOP_CHARS: usize = 400;
@@ -247,12 +247,7 @@ fn write_open_loops(md: &mut String, digest: &AgentDigest) {
 fn is_open_loop(event: &Event) -> bool {
     match event.kind {
         EventKind::Error => true,
-        EventKind::ToolCall => event.tool.as_ref().is_some_and(|tool| {
-            tool.error.is_some()
-                || tool.status.contains("error")
-                || tool.status.contains("fail")
-                || tool.status.contains("cancel")
-        }),
+        EventKind::ToolCall => event.tool.as_ref().is_some_and(ToolEvent::failed),
         _ => false,
     }
 }
@@ -329,6 +324,7 @@ mod tests {
             name: "ferry-dev".to_owned(),
             status: AgentStatus::Active,
             persona: None,
+            current_target: None,
             parent_ids: Vec::new(),
             hops: vec![AgentHop {
                 seq: 1,
